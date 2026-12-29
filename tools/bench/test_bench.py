@@ -631,7 +631,8 @@ log_lines = [
                 mast_bin.write_bytes(b"")
                 self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), "arm64-mast")
                 # HAYT_ARM64_TRANSLATOR overrides auto detection.
-                for val, expected in (("fex", "arm64-fex"), ("crossarch", "arm64-crossarch"), ("mast", "arm64-mast")):
+                for val, expected in (("fex", "arm64-fex"), ("crossarch", "arm64-crossarch"),
+                                      ("mast", "arm64-mast"), ("mast-arm64ec", "arm64-mast-arm64ec")):
                     os.environ["HAYT_ARM64_TRANSLATOR"] = val
                     self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), expected)
             finally:
@@ -640,12 +641,28 @@ log_lines = [
                 else:
                     os.environ["HAYT_ARM64_TRANSLATOR"] = old_env
 
-        for rt in ("auto", "arm64-mast"):
+        for rt in ("auto", "arm64-mast", "arm64-mast-arm64ec", "mast-arm64ec"):
             buf = io.StringIO()
             with redirect_stdout(buf):
                 rc = ab_pr.main(["--dry-run", "--runtime", rt, "--profile", "bench-seriesx-1440p-nofg"])
             self.assertEqual(rc, 0)
             self.assertIn(f"runtime={rt}", buf.getvalue())
+
+    def test_mast_drive_uses_selected_guest(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            repo = Path(directory)
+            cid = "ab" * 16
+            for name, target in (("arm64-mast", "x86_64-pc-windows-gnullvm"),
+                                 ("arm64-mast-arm64ec", "arm64ec-pc-windows-msvc")):
+                exe = repo / "target" / target / "release/hayt-rt.exe"
+                exe.parent.mkdir(parents=True)
+                exe.touch()
+                with mock.patch.object(run_bench, "resolve_mast_bin", return_value="mast"), \
+                     mock.patch.object(run_bench.subprocess, "check_output",
+                                  side_effect=[f"container  {cid}", str(repo)]) as cli:
+                    self.assertEqual(run_bench.resolve_mast_drive_c(repo, name), repo)
+                    self.assertEqual(cli.call_args_list[0].args[0], ["mast", "inspect", str(exe)])
+                    self.assertEqual(cli.call_args_list[1].args[0], ["mast", "containers", "path", cid])
 
     def test_spawn_shot_helpers_and_cli_flags(self) -> None:
         self.assertIsNone(run_bench.parse_frame_summary_readiness("ordinary log line"))

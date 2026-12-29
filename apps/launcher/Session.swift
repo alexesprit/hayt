@@ -21,6 +21,7 @@ struct InstallState: Equatable, Sendable {
     let arm64Installed: Bool
     let arm64CrossArch: Bool
     let arm64LegacyLoader: Bool
+    let arm64ECGuestBuilt: Bool
     let hasArm64MetalSo: Bool
     let fsrInstalled: Bool
     let fsrNeedsUpdate: Bool
@@ -67,6 +68,7 @@ struct InstallState: Equatable, Sendable {
             arm64Installed: arm64Installed,
             arm64CrossArch: arm64CrossArch,
             arm64LegacyLoader: arm64LegacyLoader,
+            arm64ECGuestBuilt: fm.fileExists(atPath: root.appendingPathComponent("target/arm64ec-pc-windows-msvc/release/hayt-rt.exe").path),
             hasArm64MetalSo: hasArm64MetalSo,
             fsrInstalled: fsrInstalled,
             fsrNeedsUpdate: fsrNeedsUpdate,
@@ -117,11 +119,16 @@ final class Session: ObservableObject {
     var activeTranslator: String {
         switch settings.values[wineRuntime.id] {
         case "arm64-mast": return "mast"
+        case "arm64-mast-arm64ec": return "mast-arm64ec"
         case "arm64-crossarch": return "crossarch"
         case "arm64-fex": return "fex"
         default: return installState.preferredTranslator
         }
     }
+
+    var mastArm64EC: Bool { activeTranslator == "mast-arm64ec" }
+    var usesMast: Bool { activeTranslator == "mast" || mastArm64EC }
+    var arm64ECGuestBuilt: Bool { installState.arm64ECGuestBuilt }
 
     private func scheduleSettingsSave() {
         saveWorkItem?.cancel()
@@ -1103,14 +1110,16 @@ final class Session: ObservableObject {
     }
 
     var checks: [(String, Bool)] {
-        if activeTranslator == "mast" {
-            return [
+        if usesMast {
+            var checks = [
                 ("Hayt source folder", installState.hasSource),
                 ("Hayt runtime CLI", installState.hasCli),
                 ("Mast Framework", installState.mastInstalled),
                 ("Compatible Mast version (\(Settings.recommendedMastVersion)+)", installState.mastExternalBridgesOK),
                 ("Hayt Metal graphics support", installState.mastBridgesInstalled),
             ]
+            if mastArm64EC { checks.append(("ARM64EC guest (experimental)", arm64ECGuestBuilt)) }
+            return checks
         }
         return [
             ("Hayt source folder", installState.hasSource),
@@ -1125,8 +1134,8 @@ final class Session: ObservableObject {
     var mastBridgesInstalled: Bool { installState.mastBridgesInstalled }
     var mastInstalledVersion: String? { installState.mastInstalledVersion }
     var mastNeedsUpgrade: Bool { installState.mastNeedsUpgrade }
-    var mastUpgradeBlocksPlay: Bool { activeTranslator == "mast" && installState.mastNeedsUpgrade }
-    var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade }
+    var mastUpgradeBlocksPlay: Bool { usesMast && installState.mastNeedsUpgrade }
+    var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade && (!mastArm64EC || arm64ECGuestBuilt) }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
     var arm64LegacyLoader: Bool { installState.arm64LegacyLoader }
@@ -1715,7 +1724,7 @@ final class Session: ObservableObject {
         guard !running && !isPgoBuilding else { return }
         if let issue = settings.problem(root: root) { error = issue; return }
         if needsSetup { error = "Missing components. See System for setup instructions."; return }
-        let switchingAwayFromMast = options.runtimeOverride != nil && options.runtimeOverride != "mast"
+        let switchingAwayFromMast = options.runtimeOverride.map { !["mast", "mast-arm64ec", "arm64-mast", "arm64-mast-arm64ec"].contains($0) } ?? false
         if mastUpgradeBlocksPlay && !switchingAwayFromMast {
             error = "Mast \(Settings.recommendedMastVersion) or newer is required. Upgrade Mast before playing."
             return
@@ -1746,14 +1755,15 @@ final class Session: ObservableObject {
 
     func setup() {
         guard !running && !isPgoBuilding else { return }
-        let kind: SetupKind = activeTranslator == "mast" ? .mast : .arm64
+        if mastArm64EC { installMast(); return }
+        let kind: SetupKind = usesMast ? .mast : .arm64
         run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: kind)
     }
 
     /// Automatic Mast Framework + bridge + runtime installer (Play / System page).
     func installMast() {
         guard !running && !isPgoBuilding else { return }
-        run(Settings.mastSetupProcess(root: root), setup: true, setupKind: .mast)
+        run(Settings.mastSetupProcess(root: root, arm64ec: mastArm64EC), setup: true, setupKind: .mast)
     }
 
     /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on Mast < 1.0.40.
@@ -1838,7 +1848,7 @@ final class Session: ObservableObject {
             try Data().write(to: file, options: .withoutOverwriting)
             log = file
             if setup {
-                let kind = setupKind ?? (activeTranslator == "mast" ? .mast : .arm64)
+                let kind = setupKind ?? (usesMast ? .mast : .arm64)
                 self.setupKind = kind
                 self.setupProgress = SetupProgress.parse(kind: kind, output: "")
                 self.setupJustCompleted = false

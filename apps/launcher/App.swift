@@ -2868,7 +2868,7 @@ struct StorageCleanupPanel: View {
         let known = Set(Self.switches).union(s.settings.extra.keys).subtracting(managed)
         let filtered = known.filter { search.isEmpty || $0.localizedCaseInsensitiveContains(search) }.sorted()
         let custom = search.uppercased()
-        let displayFixes = advancedDisplayFixes.filter { $0.id != "HAYT_APP" || s.activeTranslator != "mast" }
+        let displayFixes = advancedDisplayFixes.filter { $0.id != "HAYT_APP" || !s.usesMast }
         return Group {
             Text("Proven stability, visual, and GPU optimizations are enabled automatically for your Mac. Only change the switches below if you are troubleshooting, opting into an experimental feature, or overriding an automatic memory policy.")
                 .foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)

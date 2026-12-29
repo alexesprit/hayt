@@ -372,8 +372,8 @@ let controlsMore = [
 ]
 let inputOptions = controlsPrimary + controlsMore
 let wineRuntime = Option("WINE_RUNTIME", "Runtime / translator",
-    "arm64-mast:Mast Framework (recommended)|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
-    "Mast Framework is faster, simpler, and recommended. Native ARM64 Wine 12 (CrossArch or FEX) is optional and not recommended for most players.")
+    "arm64-mast:Mast Framework (x86-64, recommended)|arm64-mast-arm64ec:Mast ARM64EC (experimental)|arm64-crossarch:Apple CrossArch|arm64-fex:FEX-darwin",
+    "Mast defaults to the x86-64 guest. ARM64EC is experimental. Native ARM64 Wine 12 (CrossArch or FEX) is optional.")
 let systemRuntimeOptions = [wineRuntime]
 let advancedDisplayFixes = [
     Option("METALFX_FG_CLEAN", "Motion clean-up", "1:On|0:Off",
@@ -1184,7 +1184,7 @@ struct Settings: Codable {
         mastInstalled: Bool,
         mastExternalBridgesOK: Bool
     ) -> String {
-        guard activeTranslator == "mast" else { return "Run ARM64 setup" }
+        guard activeTranslator == "mast" || activeTranslator == "mast-arm64ec" else { return "Run ARM64 setup" }
         if !mastInstalled { return "Install Mast" }
         if !mastExternalBridgesOK { return "Upgrade Mast" }
         return "Finish setup"
@@ -1238,6 +1238,7 @@ struct Settings: Codable {
 
     var arm64Translator: String? {
         switch values[wineRuntime.id] {
+        case "arm64-mast-arm64ec": return "mast-arm64ec"
         case "arm64-crossarch": return "crossarch"
         case "arm64-fex": return "fex"
         case "arm64-mast": return "mast"
@@ -1256,12 +1257,15 @@ struct Settings: Codable {
             if arm64Installed && legacyLoader { return label + " (needs SDK 13+ loader)" }
             return (arm64Installed && crossArch) ? label + " (not recommended)" : label + " (not installed)"
         case "arm64-fex": return arm64Installed ? label + " (not recommended)" : label + " (not installed)"
-        case "arm64-mast": return mastInstalled ? label : label + " (not installed)"
+        case "arm64-mast", "arm64-mast-arm64ec": return mastInstalled ? label : label + " (not installed)"
         default: return label
         }
     }
 
     func runtimeHint(arm64Installed: Bool, crossArch: Bool, mastInstalled: Bool = false, legacyLoader: Bool = false) -> String {
+        if arm64Translator == "mast-arm64ec" {
+            return "The experimental ARM64EC guest can crash during fault tracking on Mast 1.0.40. Select Mast Framework for the default x86-64 guest."
+        }
         if mastInstalled && arm64Installed {
             if legacyLoader {
                 return "Mast Framework is ready and recommended (faster). Native ARM64 Wine 12 is installed with a macOS 12 SDK loader (FEX only; Apple CrossArch requires an SDK 13+ signed loader) and is not recommended for everyday play."
@@ -2624,11 +2628,11 @@ struct Settings: Codable {
         return p
     }
 
-    static func mastSetupProcess(root: URL) -> Process {
+    static func mastSetupProcess(root: URL, arm64ec: Bool = false) -> Process {
         let p = Process()
         p.currentDirectoryURL = root
         p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        p.arguments = [root.appendingPathComponent("tools/macos/install-mast.sh").path]
+        p.arguments = [root.appendingPathComponent("setup.sh").path, arm64ec ? "--mast-arm64ec" : "--mast"]
         var env = baseEnvironment
         env["HAYT_SKIP_LAUNCHER_BUILD"] = "1"
         env["NONINTERACTIVE"] = "1"
@@ -3162,6 +3166,7 @@ sys.exit(1)
 
     func effectiveTranslator(root: URL) -> String {
         switch values[wineRuntime.id] {
+        case "arm64-mast-arm64ec": return "mast-arm64ec"
         case "arm64-mast": return "mast"
         case "arm64-crossarch": return "crossarch"
         case "arm64-fex": return "fex"
@@ -3801,6 +3806,7 @@ extension Settings {
         let rtShort: String
         if rtRaw.contains("crossarch") { rtShort = "CrossArch" }
         else if rtRaw.contains("fex") { rtShort = "FEX" }
+        else if rtRaw.hasSuffix("mast-arm64ec") { rtShort = "Mast ARM64EC" }
         else { rtShort = "Mast" }
         var parts = [presetLabel, outText, rayText, upText, fgText]
         if fpsCapUncapped {

@@ -90,6 +90,13 @@ struct LauncherTests {
         settings.values[wineRuntime.id] = "arm64-mast"
         precondition(settings.arm64Translator == "mast")
         precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == "mast")
+        settings.values[wineRuntime.id] = "arm64-mast-arm64ec"
+        precondition(settings.arm64Translator == "mast-arm64ec")
+        precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == "mast-arm64ec")
+        precondition(settings.effectiveTranslator(root: repo) == "mast-arm64ec")
+        precondition(Settings.setupActionTitle(activeTranslator: "mast-arm64ec", mastInstalled: true, mastExternalBridgesOK: true) == "Finish setup")
+        precondition(Settings.mastSetupProcess(root: repo, arm64ec: true).arguments?.last == "--mast-arm64ec")
+        precondition(Settings.mastSetupProcess(root: repo).arguments?.last == "--mast")
         settings.values[wineRuntime.id] = "arm64-fex"
 
         // 3b. HAYT_RAYS emitted (never bare RAYS), FSR4 omitted when not installed, Series X profile enables 1440p/4K

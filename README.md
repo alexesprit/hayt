@@ -50,7 +50,7 @@ cd hayt
 ./setup.sh
 ```
 
-`./setup.sh` (`--auto` default; or `--mast`, `--wine`, `--all`) sets up the runtime, installs **FSR 4 v5.3** and **AMD Redstone** out of the box (non-fatal fallback to MetalFX if offline), builds the CLI & bridges, builds `Hayt.app` using Xcode Command Line Tools alone, and links `/Applications/Hayt.app`.
+`./setup.sh` (`--auto` default; or `--mast`, `--mast-arm64ec`, `--wine`, `--all`) sets up the runtime, installs **FSR 4 v5.3** and **AMD Redstone** out of the box (non-fatal fallback to MetalFX if offline), builds the CLI & bridges, builds `Hayt.app` using Xcode Command Line Tools alone, and links `/Applications/Hayt.app`.
 
 ### 2. Launch (`Hayt.app` or CLI)
 
@@ -73,7 +73,7 @@ cd hayt
 # Optional ahead-of-time Direct-AIR shader/pipeline prewarm
 ./target/release/hayt prewarm --profile default "/path/to/title.exe"
 
-# Launch with hardware-adaptive defaults (override with --runtime mast | fex | crossarch)
+# Launch with hardware-adaptive defaults (override with --runtime mast | mast-arm64ec (experimental) | fex | crossarch)
 ./target/release/hayt run "/path/to/title.exe"
 
 # Launch in pure native FPS benchmark mode (FG off, stats enabled, 100 ms hitch threshold)
@@ -165,7 +165,7 @@ Hayt keeps saves, in-game `F10` settings, and `controls.ini` in a single shared 
 |---|---|
 | [Architecture](docs/architecture.md) | Pipeline diagram, modular crate map, import resolution, and shader lowering |
 | [Native ARM64 Wine 12](docs/macos-arm64.md) | ARM64 Wine 12 + ARM64EC (`CrossArchitecture` / `FEX-darwin`) setup and notes |
-| [Mast Framework](docs/macos-mast.md) | External Mast Framework runtime (`--runtime mast`), bridge signing, and drive layout |
+| [Mast Framework](docs/macos-mast.md) | Default x86-64 guest, experimental ARM64EC guest, bridge signing and drive layout |
 | [Shader Pipeline](docs/metal/SHADER_PIPELINE.md) | Direct-AIR 2.7 (`MTLB` v2.8) pipeline and historical MSC measurements |
 | [Configuration & HardwarePolicy](docs/config-architecture.md) | 6-layer precedence, Apple 7–10 / RAM / macOS policy matrix, and `BridgeConfig` ABI 43 |
 | [Benchmarking & Visual A/B](docs/BENCHMARKING.md) | Clean-room `scenario.jsonl` protocol, `hayt bench ab`, and `visual-shot.h` capture |
