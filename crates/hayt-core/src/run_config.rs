@@ -897,6 +897,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_TITLE_PROFILE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_DLL", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_WINE_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_SHADER_CAPTURE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MAST_DIR", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_MAST", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_ARM64EC_SDK", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
@@ -2360,10 +2361,13 @@ mod tests {
         let mut non_shader_env = BTreeMap::new();
         non_shader_env.insert("HAYT_OUTPUT".to_owned(), "3840x2160".to_owned());
         non_shader_env.insert("HAYT_METAL_STATS".to_owned(), "1".to_owned());
+        non_shader_env.insert("HAYT_SHADER_CAPTURE".to_owned(), "capture.bin".to_owned());
         let non_shader = resolve(&ResolveInput {
             explicit_env: non_shader_env,
             ..Default::default()
         });
+        assert_eq!(base.get("HAYT_SHADER_CAPTURE"), "");
+        assert_eq!(non_shader.get("HAYT_SHADER_CAPTURE"), "capture.bin");
         assert_eq!(base.shader_option_bitmask(), non_shader.shader_option_bitmask());
 
         let mut shader_env = BTreeMap::new();

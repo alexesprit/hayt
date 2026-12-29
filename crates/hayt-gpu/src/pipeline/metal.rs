@@ -1082,7 +1082,17 @@ impl MetalPipeline {
             && let Some(vs_bytes) = stages[0].0.raw_container()
         {
             let opts = stages[0].0.options.unwrap_or_else(crate::shader_cache::runtime_options);
-            hayt_shader::emit::translate_fused_geom(&vs_bytes, opts, fk).ok()
+            let invoke = || hayt_shader::emit::translate_fused_geom(&vs_bytes, opts, fk);
+            #[cfg(windows)]
+            let made = {
+                use crate::shader_cache::capture;
+                use hayt_shader::emit::trace::{Kind, Request, ResultRef};
+                let request = Request { first: &vs_bytes, options: opts, kind: Kind::Fused(fk) };
+                capture::shader(request, invoke, |hair| ResultRef::Fused(hair))
+            };
+            #[cfg(not(windows))]
+            let made = invoke();
+            made.ok()
         } else {
             None
         };
