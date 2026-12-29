@@ -470,10 +470,12 @@ static void mtl4_fg_project_release(void);
 static void mtl4_sync_to_m3(id<MTLCommandBuffer> m3_cb);
 static u64 mtl4_sync_from_m3(id<MTLCommandBuffer> m3_cb);
 struct present_args;
+@class HaytFGPresent;
+static BOOL mtl4_fg_present_available(void);
 static BOOL present_mtl4_body(
     struct present_args *a, id<CAMetalDrawable> drawable, id<CAMetalDrawable> drawable_interp,
     id<MTLTexture> target, BOOL fit, MTLViewport viewport, id<MTLRenderPipelineState> pipeline,
-    u64 start, u64 before_fg, u64 before_real, u64 real_ns);
+    u64 start, u64 before_fg, u64 before_real, u64 real_ns, HaytFGPresent *job, BOOL want_fg);
 
 // 0: the device, its queue, the completion event and the residency set,
 // made once. `completion` and `errors` are PE words this library writes.
