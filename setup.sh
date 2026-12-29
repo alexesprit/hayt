@@ -23,17 +23,19 @@ while (( $# > 0 )); do
   case "$1" in
     --auto) setup_mode="auto" ;;
     --mast) setup_mode="mast" ;;
+    --mast-arm64ec) setup_mode="mast-arm64ec" ;;
     --wine) setup_mode="wine" ;;
     --all) setup_mode="all" ;;
     -h|--help)
-      print "Usage: ./setup.sh [--auto | --mast | --wine | --all]"
+      print "Usage: ./setup.sh [--auto | --mast | --mast-arm64ec | --wine | --all]"
       print "  --auto  (default) Auto-install official signed Mast Framework 1.0.40+, bridges, runtime & CLI (~2 min, zero signing)"
       print "  --mast  Auto-install signed Mast Framework, bridges, runtime & CLI (~2 min)"
+      print "  --mast-arm64ec  Mast setup plus experimental ARM64EC guest (requires Mast 1.0.40 or later)"
       print "  --wine  Build optional Native ARM64 Wine 12 + CrossArch/FEX runtime (~20 min)"
       print "  --all   Install Mast Framework and also build Native ARM64 Wine 12"
       exit 0
       ;;
-    *) die "unknown option '$1' (expected --auto, --mast, --wine, or --all)" ;;
+    *) die "unknown option '$1' (expected --auto, --mast, --mast-arm64ec, --wine, or --all)" ;;
   esac
   shift
 done
@@ -46,7 +48,7 @@ fi
 if [[ $setup_mode == mast ]]; then
   exec "$ROOT/tools/macos/install-mast.sh"
 fi
-if [[ $setup_mode == all ]]; then
+if [[ $setup_mode == all || $setup_mode == mast-arm64ec ]]; then
   "$ROOT/tools/macos/install-mast.sh"
 fi
 
@@ -61,17 +63,23 @@ command -v brew > /dev/null || die "Homebrew is missing. Install it from https:/
 
 ALIAS="$HOME/Library/Caches/hayt-macos-arm64"
 mkdir -p "$ALIAS" "$ROOT/target"
-ln -sfn "$ROOT/target" "$ALIAS/target"
+if [[ $setup_mode != mast-arm64ec ]]; then
+  ln -sfn "$ROOT/target" "$ALIAS/target"
+fi
 WINE_DIR="$ALIAS/target/wine-arm64"
 
-if [[ ! -x $WINE_DIR/bin/wine ]]; then
+if [[ $setup_mode != mast-arm64ec && ! -x $WINE_DIR/bin/wine ]]; then
   free_gb=$(( $(df -Pk "$ROOT" | awk 'NR == 2 { print $4 }') / 1024 / 1024 ))
   (( free_gb >= 20 )) || die "first-time ARM64 Wine + FEX setup needs about 20 GB free and this disk has ${free_gb} GB. Free some space and run ./setup.sh again"
 fi
 
 # 2. Homebrew tools and Rust arm64ec target.
 BREW="$(brew --prefix)"
-wanted=(rustup cmake ninja bison flex msitools llvm lld pkgconf sdl2 gnutls freetype)
+if [[ $setup_mode == mast-arm64ec ]]; then
+  wanted=(rustup msitools llvm lld)
+else
+  wanted=(rustup cmake ninja bison flex msitools llvm lld pkgconf sdl2 gnutls freetype)
+fi
 missing=()
 for f in $wanted; do brew list --formula "$f" > /dev/null 2>&1 || missing+=("$f"); done
 if (( ${#missing} )); then
@@ -129,6 +137,14 @@ export LLVM_MINGW HAYT_LLVM_MINGW="$LLVM_MINGW"
 # 4. Microsoft ARM64EC CRT + Windows 11 SDK import libraries.
 say "checking Microsoft ARM64EC SDK import libraries"
 "$ROOT/tools/macos/fetch-arm64ec-sdk.sh"
+
+if [[ $setup_mode == mast-arm64ec ]]; then
+  say "building experimental ARM64EC guest for Mast"
+  cargo build --locked --release --target arm64ec-pc-windows-msvc -p hayt-runtime
+  warn "The experimental ARM64EC guest can crash during fault tracking on Mast 1.0.40."
+  print "Inspect with ./target/release/hayt doctor --runtime mast-arm64ec"
+  exit 0
+fi
 
 # Direct-AIR 2.7 is built in; standalone Apple Metal Shader Converter is no longer required.
 

@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::policy::ensure_outside_repo;
 use crate::run_config::{
-    HostCaps, ResolvedConfig, SafeMode, ValueSource, WineRuntime, json_str, registry_spec,
+    HostCaps, ResolvedConfig, SafeMode, ValueSource, json_str, registry_spec,
 };
 
 const WORKAROUNDS_SCHEMA_VERSION: u32 = 1;
@@ -1286,7 +1286,7 @@ pub fn analyze_session(
     };
 
     // Rule 1: Outdated Mast Framework
-    if resolved.host.runtime == WineRuntime::Arm64Mast && host_health.mast_needs_upgrade {
+    if resolved.host.runtime.is_mast() && host_health.mast_needs_upgrade {
         let cur = host_health.mast_version.as_deref().unwrap_or("unknown");
         let rec = host_health
             .recommended_mast_version
@@ -2018,7 +2018,7 @@ pub fn analyze_session(
                 rule: "log:guest-crash-secondary".to_owned(),
             });
         }
-    } else if resolved.host.runtime == WineRuntime::Arm64Mast && log_summary.mast_sigbus {
+    } else if resolved.host.runtime.is_mast() && log_summary.mast_sigbus {
         findings.push(DiagnosisFinding {
             id: "mast-host-signal".to_owned(),
             severity: FindingSeverity::Critical,
@@ -2160,7 +2160,7 @@ pub fn analyze_session(
             detail,
             rule: "log:guest-crash-exception".to_owned(),
         });
-        if resolved.host.runtime == WineRuntime::Arm64Mast {
+        if resolved.host.runtime.is_mast() {
             tip_candidates.push(TroubleshootCandidate {
                 id: "runtime-crossarch".to_owned(),
                 title: "Optional: test with ARM64 CrossArch if installed (--runtime crossarch)".to_owned(),
@@ -3806,7 +3806,7 @@ fn percent_encode(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::run_config::{ResolveInput, resolve};
+    use crate::run_config::{ResolveInput, WineRuntime, resolve};
 
     fn sample_host(gpu_family: u32, ram_gb: u32, runtime: WineRuntime) -> HostCaps {
         HostCaps {

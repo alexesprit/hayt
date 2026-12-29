@@ -26,6 +26,7 @@ pub enum WineRuntime {
     Arm64CrossArch,
     Arm64Fex,
     Arm64Mast,
+    Arm64MastEc,
 }
 
 impl WineRuntime {
@@ -34,6 +35,18 @@ impl WineRuntime {
             Self::Arm64CrossArch => "arm64-crossarch",
             Self::Arm64Fex => "arm64-fex",
             Self::Arm64Mast => "arm64-mast",
+            Self::Arm64MastEc => "arm64-mast-arm64ec",
+        }
+    }
+
+    pub const fn is_mast(self) -> bool {
+        matches!(self, Self::Arm64Mast | Self::Arm64MastEc)
+    }
+
+    pub const fn guest_target(self) -> &'static str {
+        match self {
+            Self::Arm64Mast => "x86_64-pc-windows-gnullvm",
+            Self::Arm64MastEc | Self::Arm64CrossArch | Self::Arm64Fex => "arm64ec-pc-windows-msvc",
         }
     }
 
@@ -42,7 +55,8 @@ impl WineRuntime {
             "crossarch" | "arm64-crossarch" | "arm64" => Ok(Self::Arm64CrossArch),
             "fex" | "arm64-fex" => Ok(Self::Arm64Fex),
             "mast" | "arm64-mast" => Ok(Self::Arm64Mast),
-            other => bail!("unsupported runtime '{other}' (expected crossarch, fex, or mast)"),
+            "mast-arm64ec" | "arm64-mast-arm64ec" => Ok(Self::Arm64MastEc),
+            other => bail!("unsupported runtime '{other}' (expected crossarch, fex, mast, or mast-arm64ec)"),
         }
     }
 }
@@ -287,11 +301,10 @@ impl HostCaps {
         let gpu_family = detect_gpu_family(repo_root, selected_bridge_dir).unwrap_or(9);
         let ram_gb = detect_ram_gb().unwrap_or(24);
         let macos_major = detect_macos_major().unwrap_or(26);
-        let runtime = match std::env::var("HAYT_ARM64_TRANSLATOR").as_deref() {
-            Ok("fex" | "arm64-fex") => WineRuntime::Arm64Fex,
-            Ok("mast" | "arm64-mast") => WineRuntime::Arm64Mast,
-            Ok("crossarch" | "arm64-crossarch" | "arm64") => WineRuntime::Arm64CrossArch,
-            _ => {
+        let runtime = std::env::var("HAYT_ARM64_TRANSLATOR")
+            .ok()
+            .and_then(|value| WineRuntime::parse(&value).ok())
+            .unwrap_or_else(|| {
                 if detect_mast_usable(repo_root) {
                     WineRuntime::Arm64Mast
                 } else if let Some(wine_dir) = detect_arm64_wine_dir(repo_root)
@@ -302,8 +315,7 @@ impl HostCaps {
                 } else {
                     WineRuntime::Arm64CrossArch
                 }
-            }
-        };
+            });
         let fsr4_installed = detect_fsr4_installed_in(repo_root);
         let redstone_installed = detect_redstone_installed();
         let form_factor = detect_form_factor();
@@ -2438,10 +2450,11 @@ pub fn resolve(input: &ResolveInput) -> ResolvedConfig {
             WineRuntime::Arm64CrossArch => "crossarch",
             WineRuntime::Arm64Fex => "fex",
             WineRuntime::Arm64Mast => "mast",
+            WineRuntime::Arm64MastEc => "mast-arm64ec",
         },
         ValueSource::HardwarePolicy("arm64-runtime"),
     );
-    if h.runtime == WineRuntime::Arm64Mast {
+    if h.runtime.is_mast() {
         // Under Mast, Win32 THREAD_PRIORITY_ABOVE_NORMAL (+1) maps directly to
         // macOS QOS_CLASS_USER_INTERACTIVE (PRI 46T), while default-priority (0)
         // threads (including the title's 5 subrender workers) run at
@@ -3862,6 +3875,7 @@ mod tests {
                         WineRuntime::Arm64CrossArch,
                         WineRuntime::Arm64Fex,
                         WineRuntime::Arm64Mast,
+                        WineRuntime::Arm64MastEc,
                     ] {
                         let resolved = resolve(&ResolveInput {
                             host: HostCaps {
@@ -3997,13 +4011,13 @@ mod tests {
                         assert_eq!(resolved.get("HAYT_METAL_SHARED_PSO"), "1");
                         assert_eq!(
                             resolved.get("HAYT_THREAD_PRIORITY_CAP"),
-                            if runtime == WineRuntime::Arm64Mast { "0" } else { "1" }
+                            if runtime.is_mast() { "0" } else { "1" }
                         );
                         assert_eq!(resolved.get("HAYT_METAL_RECORD_QOS"), "1");
                         assert_eq!(resolved.get("HAYT_PIN_TABLES"), "1");
                         assert_eq!(
                             resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"),
-                            if runtime == WineRuntime::Arm64Mast { "1" } else { "0" }
+                            if runtime.is_mast() { "1" } else { "0" }
                         );
                         // Invariant 13: Promoted Batch 1 & 2 defaults are active everywhere
                         for key in [
@@ -4172,6 +4186,25 @@ mod tests {
         });
         assert_eq!(resolved.get("HAYT_METAL_RESIDENCY_KEEP"), "250");
         assert!(resolved.fallback_count() >= 1);
+    }
+
+    #[test]
+    fn mast_ec_round_trips_without_changing_the_default_mast_guest() {
+        let host = HostCaps::parse_override("runtime=mast-arm64ec", &HostCaps::default()).unwrap();
+        assert_eq!(host.runtime, WineRuntime::Arm64MastEc);
+        assert_eq!(host.runtime.as_str(), "arm64-mast-arm64ec");
+        let parsed = HostCaps::parse_override(&host.to_spec(), &HostCaps::default()).unwrap();
+        assert_eq!(parsed.runtime, host.runtime);
+        assert_eq!(host.runtime.guest_target(), "arm64ec-pc-windows-msvc");
+        let mut x64 = host.clone();
+        x64.runtime = WineRuntime::parse("mast").unwrap();
+        assert_eq!(x64.runtime.guest_target(), "x86_64-pc-windows-gnullvm");
+        let fallback = resolve(&ResolveInput { host: x64, ..Default::default() });
+        let resolved = resolve(&ResolveInput { host, ..Default::default() });
+        assert_eq!(resolved.shader_option_bitmask(), fallback.shader_option_bitmask());
+        assert_eq!(resolved.get("HAYT_ARM64_TRANSLATOR"), "mast-arm64ec");
+        assert_eq!(resolved.get("HAYT_THREAD_PRIORITY_CAP"), "0");
+        assert_eq!(resolved.get("HAYT_METAL_PUMP_WRAP_CACHE"), "1");
     }
 
     #[test]

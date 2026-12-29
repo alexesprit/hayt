@@ -1241,10 +1241,14 @@ static void hud_fill_upscaler(
 
 static const char *hud_runtime_label(void)
 {
+    const char *translator = getenv("HAYT_ARM64_TRANSLATOR");
+    if (translator && (strcasecmp(translator, "mast-arm64ec") == 0 ||
+                       strcasecmp(translator, "arm64-mast-arm64ec") == 0))
+        return "MAST EC";
     return hud_runtime_badge_for_env(
         g_mast_host != 0,
         getenv("HAYT_MAST"),
-        getenv("HAYT_ARM64_TRANSLATOR"),
+        translator,
         getenv("WINEPREFIX"));
 }
 
