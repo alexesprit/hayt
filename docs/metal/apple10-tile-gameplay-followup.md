@@ -1,5 +1,7 @@
 # Apple 10 tile learning after the 12:27 gameplay session
 
+The [cache policy follow-up](apple10-tile-cache-policy.md) tests configurable capacity, admission, and retention offline. The historical reconstruction below still describes the original cache.
+
 The second learning run on 30 December 2026 lasted 578.9 s, from 12:27:42 to 12:37:21 local time. It ran on the M5 Pro with Mast, 1280×720 input, 2560×1440 output, and Redstone frame generation. The last guest frame summary recorded frame 16,971. The tuner loaded 256 records from the previous run and wrote a complete 256-record cache on exit. This analysis reused the existing log and final tuning JSON. Its comparison with MetalFX requires a separate session.
 
 The reproducible exports are in `Hayt-data/research/tile-autotune-followup`. `convergence.svg` and `cache-pressure.svg` are the original vector charts, with PNG previews. `historical-windows.csv`, `historical-events.csv`, `observed-frames.csv`, `classes-ranked.csv`, `dimensions-ranked.csv`, and `capacity.csv` contain the plotted values and calculations. `end-of-session-tuning.json` is the 304 KB tuning file only. Earlier sessions and large runtime caches are referenced in place. [Tuner design](apple10-tile-autotune.md) · [Analysis tool](../../tools/bench/tile_tune_report.py)

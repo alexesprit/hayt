@@ -1,5 +1,7 @@
 # Apple 10 render tile autotuning
 
+The [cache policy follow-up](apple10-tile-cache-policy.md) documents the current capacity, admission, retention, cache path, and runtime controls. Measurements on this page used the original 256-entry, four-way cache.
+
 Hayt can learn which tile dimensions suit recurring Metal 4 render passes as they occur in gameplay. Each occurrence encodes one render pass. The experiment is disabled by default and is currently admitted on Apple 10 GPUs with Metal 4. The standalone measurements use one 20-core M5 Pro on macOS 27.3.1.
 
 Upstream main was fetched before implementation and remained at `1a88970`. The recent commits, open and merged PRs, and issue searches showed the fixed Apple 9 table and rotating forced-size survey, with no equivalent tuner or learned cache. The earlier Apple 10 work supplied the pass scanner, manual encoder A/B path, and comparative Metal 4 workloads. [Fetched upstream main](https://github.com/dartersfloss/hayt/commit/1a88970856b26f302bbaf29617f97246f209a0a6863) · [Earlier Apple 10 study](apple10-tile-selection.md)
@@ -30,7 +32,7 @@ Boundary timestamps can reduce overlap with adjacent work. Matching the workload
 
 ## Persistence and observability
 
-The bridge stores `render-tile-tuning.json` in the resolved, external Metal pipeline cache directory. It uses the existing Hayt cache namespace and does not introduce a profile or an additional gameplay launcher. A typical namespace stores it beneath `Hayt-data/cache/experiments/<namespace>/shared/metal/hayt/cache/metal-cache-m4-*/`. The cache location is printed when the tuner starts. For a supported learning session, a sibling `render-tile-tuning.lock` gives one process exclusive write access. Contended writers use read-only mode. A disabled Metal cache also disables the autotuner.
+The original bridge stored `render-tile-tuning.json` in the resolved, external Metal pipeline cache directory. The current bridge keeps that file as a read-only seed and saves compatible evidence in `render-tile-tuning-compact.json`. A typical namespace stores it beneath `Hayt-data/cache/experiments/<namespace>/shared/metal/hayt/cache/metal-cache-m4-*/`. The cache location is printed when the tuner starts. For a supported learning session, a sibling `render-tile-tuning.lock` gives one process exclusive write access. Contended writers use read-only mode. A disabled Metal cache also disables the autotuner.
 
 The cache is bounded to 256 entries and 1 MiB. Updates use atomic replacement on a serial utility queue, at most every 30 seconds and on orderly exit. A stopped process can lose recent observations while leaving the previous complete file readable. Incompatible headers, malformed rows and unfinished rounds are ignored. Compatibility covers the cache schema and policy, GPU family and device name, Mac model, macOS build, and the Metal compiler/archive variant. Workload identity is per row. Route, save snapshot, frame cap and other unrelated profile settings are absent from the compatibility string.
 
@@ -112,8 +114,8 @@ To inspect and export, take the exact cache path from the startup log. Copy it a
 
 ```sh
 find "$HOME/Hayt-data/cache/experiments/$ns/shared/metal/hayt/cache" \
-  -name render-tile-tuning.json -type f
-policy=/path/from/the/tile-tune-startup-log/render-tile-tuning.json
+  -name 'render-tile-tuning*.json' -type f
+policy=/path/from/the/tile-tune-startup-log/render-tile-tuning-compact.json
 python3 -m json.tool "$policy"
 cp -n "$policy" "$HOME/Hayt-data/research/tile-autotune-gameplay/learned-apple10.json"
 ```

@@ -166,6 +166,10 @@ def research_exports(out, windows):
     previous_frames, previous_eligible = 0, 0
     cumulative_gain = 0.0
     previous_sets = [0] * len(windows[0]["evictions_by_set"])
+    cumulative = ("admissions", "probation_hits", "probation_rejections", "blocked_admissions", "evictions_with_free_slots",
+                  "evictions_at_capacity", "reusable_evictions", "evicted_rounds", "evidence_readmissions", "relearned_choices",
+                  "accepted_rounds", "discarded_rounds", "probe_requests", "cpu_samples", "classification_cpu_ns", "lookup_cpu_ns")
+    prior = {}
     for window in windows:
         if window["schema"] != 1:
             raise ValueError("expected research telemetry schema 1")
@@ -187,12 +191,19 @@ def research_exports(out, windows):
             set_rows.append(dict(elapsed_ms=window["end_ms"], set_index=index, evictions=current - previous,
                                  cumulative_evictions=current))
         previous_sets = current_sets
-        summary.append({k: v for k, v in window.items() if k not in {"rows", "columns", "evictions_by_set", "omitted"}}
+        delta = {"interval_" + name: window[name] - prior.get(name, 0) for name in cumulative if name in window}
+        samples = delta.get("interval_cpu_samples", 0)
+        if samples:
+            delta["classification_ns_per_sample"] = delta["interval_classification_cpu_ns"] / samples
+            delta["lookup_ns_per_sample"] = delta["interval_lookup_cpu_ns"] / samples
+        occupancy = {f"sets_with_{used}_occupied_ways": count for used, count in enumerate(window.get("set_occupancy_histogram", []))}
+        summary.append({k: v for k, v in window.items() if k not in {"rows", "columns", "evictions_by_set", "omitted", "set_occupancy_histogram"}}
                        | {"interval_requests": delta_frames, "interval_eligible": window["eligible"] - previous_eligible,
                           "interval_applied_gain_us": gain, "interval_ms_per_request": gain / 1000 / delta_frames if delta_frames else None,
                           "cumulative_applied_gain_us": cumulative_gain, "unkeyed_visits": unkeyed_visits,
                           "unkeyed_applied": unkeyed_applied, "unkeyed_probes": unkeyed_probes,
-                          "unkeyed_gain_us": unkeyed_gain})
+                          "unkeyed_gain_us": unkeyed_gain} | delta | occupancy)
+        prior = window
         previous_frames, previous_eligible = window["real_present_requests"], window["eligible"]
     write_csv(out / "telemetry-windows.csv", summary)
     write_csv(out / "telemetry-classes.csv", interval_rows)
@@ -215,7 +226,8 @@ def research_exports(out, windows):
          [("Applied-choice estimate", "#6d36a6", "line", points("cumulative_applied_gain_us", 1e6))]),
     ], elapsed)
     chart(out / "telemetry-cache-pressure.svg", "Tile cache pressure during the recorded session", [
-        ("Resident classes", "Snapshots", 256, [("Resident", "#086f91", "line", points("resident"))]),
+        ("Resident classes", "Snapshots", max(row.get("capacity", 256) for row in summary),
+         [("Resident", "#086f91", "line", points("resident"))]),
         ("Cumulative cache replacements", "Separated by total occupancy at replacement",
          max(4, max(row[field] for row in summary for field in ("evictions_at_capacity", "evictions_with_free_slots"))),
          [("At capacity", "#6d36a6", "line", points("evictions_at_capacity")),
@@ -227,16 +239,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("log", type=Path)
     parser.add_argument("provenance", type=Path)
-    parser.add_argument("cache", type=Path, help="saved schema 2 cache for this run")
+    parser.add_argument("cache", type=Path, help="saved schema 2 cache for historical reconstruction, or '-' with telemetry")
     parser.add_argument("out", type=Path)
     args = parser.parse_args()
     args.out.mkdir(parents=True, exist_ok=True)
     meta = json.loads(args.provenance.read_text())
     start = timestamp(meta["started_at"])
     duration = timestamp(meta["completed_at"]) - start
-    cache = json.loads(args.cache.read_text())
-    if cache["schema"] != 2:
-        parser.error("expected tuning cache schema 2")
     with args.log.open(errors="replace") as source:
         entries, events, frames, windows = timeline(source, start)
     if windows:
@@ -244,6 +253,9 @@ def main():
         return
     if not frames or not entries:
         parser.error("expected real-frame summaries and tuner counters, or research snapshots")
+    cache = json.loads(args.cache.read_text())
+    if cache["schema"] != 2:
+        parser.error("expected tuning cache schema 2")
     ranks = ranking(cache, frames[-1][1])
     write_csv(args.out / "classes-ranked.csv", ranks)
     write_csv(args.out / "observed-frames.csv",
