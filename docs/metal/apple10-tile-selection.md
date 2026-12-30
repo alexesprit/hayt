@@ -1,5 +1,7 @@
 # Apple 10 render tile selection
 
+The separate [opt-in autotuner](apple10-tile-autotune.md) builds on this work with a persistent cache and sparse gameplay sampling.
+
 Measured on one 20-core Apple GPU in an M5 Pro with 48 GiB of unified memory and macOS 27.3.1. Smaller tiles helped several dense low-resolution passes. The largest consistent improvement came from a narrow range of target sizes and high draw work per pixel. The 720p and depth-only proxies favored the driver. The new policy and metadata scan are opt-in on Apple 10.
 
 ## Upstream and existing behavior
