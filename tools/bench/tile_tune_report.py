@@ -145,7 +145,7 @@ def chart(path, title, panels, duration):
         for name, color, kind, points in series:
             coords = [(left + (right - left) * t / duration, bottom - (bottom - top) * v / maximum)
                       for t, v in points]
-            if kind == "dot":
+            if kind == "dot" or len(coords) == 1:
                 for x, yy in coords:
                     body.append(f'<circle cx="{x:.2f}" cy="{yy:.2f}" r="5" fill="{color}"/>')
             elif coords:
@@ -161,24 +161,66 @@ def chart(path, title, panels, duration):
 
 
 def research_exports(out, windows):
-    interval_rows, summary = [], []
+    interval_rows, set_rows, summary = [], [], []
+    totals = defaultdict(Counter)
     previous_frames, previous_eligible = 0, 0
+    cumulative_gain = 0.0
+    previous_sets = [0] * len(windows[0]["evictions_by_set"])
     for window in windows:
-        lookup = [i for i, name in enumerate(window["columns"]) if name != "key"]
-        omits = window["omitted"]
-        gain = omits[3]
+        if window["schema"] != 1:
+            raise ValueError("expected research telemetry schema 1")
+        unkeyed_visits, unkeyed_applied, unkeyed_probes, unkeyed_gain = window["omitted"]
+        gain = unkeyed_gain
         delta_frames = window["real_present_requests"] - previous_frames
-        for row in window["rows"]:
-            interval_rows.append({"key": key_name(row[0]), "elapsed_ms": window["end_ms"], "present_requests": delta_frames,
-                                  **{window["columns"][i]: row[i] for i in lookup}})
-            gain += row[4]
+        for values in window["rows"]:
+            row = dict(zip(window["columns"], values, strict=True))
+            key = row.pop("key")
+            name = key_name(key)
+            identity = {"key": name, "pipelines": key[0], "width": key[1], "height": key[2]}
+            interval_rows.append(identity | {"elapsed_ms": window["end_ms"], "present_requests": delta_frames} | row)
+            totals[(name, key[0], key[1], key[2])].update({field: row[field] for field in
+                                                          ("visits", "applied", "probes", "applied_gain_us")})
+            gain += row["applied_gain_us"]
+        cumulative_gain += gain
+        current_sets = window["evictions_by_set"]
+        for index, (previous, current) in enumerate(zip(previous_sets, current_sets, strict=True)):
+            set_rows.append(dict(elapsed_ms=window["end_ms"], set_index=index, evictions=current - previous,
+                                 cumulative_evictions=current))
+        previous_sets = current_sets
         summary.append({k: v for k, v in window.items() if k not in {"rows", "columns", "evictions_by_set", "omitted"}}
                        | {"interval_requests": delta_frames, "interval_eligible": window["eligible"] - previous_eligible,
                           "interval_applied_gain_us": gain, "interval_ms_per_request": gain / 1000 / delta_frames if delta_frames else None,
-                          "unkeyed_visits": omits[0]})
+                          "cumulative_applied_gain_us": cumulative_gain, "unkeyed_visits": unkeyed_visits,
+                          "unkeyed_applied": unkeyed_applied, "unkeyed_probes": unkeyed_probes,
+                          "unkeyed_gain_us": unkeyed_gain})
         previous_frames, previous_eligible = window["real_present_requests"], window["eligible"]
     write_csv(out / "telemetry-windows.csv", summary)
     write_csv(out / "telemetry-classes.csv", interval_rows)
+    write_csv(out / "telemetry-sets.csv", set_rows)
+    ranks = [dict(key=key, pipelines=pipelines, width=width, height=height, **counts,
+                  estimated_ms_per_present=counts["applied_gain_us"] / 1000 / previous_frames if previous_frames else None)
+             for (key, pipelines, width, height), counts in totals.items() if counts["applied"]]
+    write_csv(out / "telemetry-ranked.csv", sorted(ranks, key=lambda row: -row["applied_gain_us"]))
+
+    def points(field, scale=1):
+        return [(row["end_ms"] / 1000, row[field] / scale) for row in summary]
+
+    elapsed = max(summary[-1]["end_ms"] / 1000, 1)
+    chart(out / "telemetry-convergence.svg", "Tile learning during the recorded session", [
+        ("Distinct eligible classes", "Approximate cardinality", max(4, max(row["distinct_estimate"] for row in summary)),
+         [("Distinct keys", "#086f91", "line", points("distinct_estimate"))]),
+        ("Reusable choices", "Exact resident inventory", max(4, max(row["reusable"] for row in summary)),
+         [("Reusable choices", "#087556", "line", points("reusable"))]),
+        ("Estimated cumulative encoder seconds", "Includes the unapportioned estimate", max(0.04, cumulative_gain / 1e6),
+         [("Applied-choice estimate", "#6d36a6", "line", points("cumulative_applied_gain_us", 1e6))]),
+    ], elapsed)
+    chart(out / "telemetry-cache-pressure.svg", "Tile cache pressure during the recorded session", [
+        ("Resident classes", "Snapshots", 256, [("Resident", "#086f91", "line", points("resident"))]),
+        ("Cumulative cache replacements", "Separated by total occupancy at replacement",
+         max(4, max(row[field] for row in summary for field in ("evictions_at_capacity", "evictions_with_free_slots"))),
+         [("At capacity", "#6d36a6", "line", points("evictions_at_capacity")),
+          ("With free slots", "#a34d21", "line", points("evictions_with_free_slots"))]),
+    ], elapsed)
 
 
 def main():
@@ -197,19 +239,17 @@ def main():
         parser.error("expected tuning cache schema 2")
     with args.log.open(errors="replace") as source:
         entries, events, frames, windows = timeline(source, start)
-    if not frames:
-        if windows:
-            research_exports(args.out, windows)
-            return
-        parser.error("no real-frame summaries or research snapshots in log")
+    if windows:
+        research_exports(args.out, windows)
+        return
+    if not frames or not entries:
+        parser.error("expected real-frame summaries and tuner counters, or research snapshots")
     ranks = ranking(cache, frames[-1][1])
     write_csv(args.out / "classes-ranked.csv", ranks)
     write_csv(args.out / "observed-frames.csv",
               [dict(elapsed_s=t, frame=f, fps=fps, gpu_ms=ms) for t, f, fps, ms in frames])
     write_csv(args.out / "historical-windows.csv", entries)
     write_csv(args.out / "historical-events.csv", events)
-    if windows:
-        research_exports(args.out, windows)
     dimensions = defaultdict(lambda: dict(classes=0, visits=0, proxy_ms_per_frame=0.0))
     for row in ranks:
         d = dimensions[(row["width"], row["height"])]
