@@ -3,6 +3,9 @@
 #import <Metal/Metal.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
+#include "../../../bridge/metal/tile-tune-metal.h"
+#include "../../../bridge/metal/tile-tune-store.h"
 
 #define REQUIRE(test, ...) do { if (!(test)) { fprintf(stderr, __VA_ARGS__); fputc('\n', stderr); exit(1); } } while (0)
 
@@ -110,9 +113,9 @@ static struct Sample encode(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cb
                             id<MTLRenderPipelineState> ps, id<MTLDepthStencilState> ds, struct Workload w)
 {
     [allocator reset];
-    [counter invalidateCounterRange:NSMakeRange(0, 2)];
+    if (counter) [counter invalidateCounterRange:NSMakeRange(0, 2)];
     [cb beginCommandBufferWithAllocator:allocator];
-    [cb writeTimestampIntoHeap:counter atIndex:0];
+    if (counter) [cb writeTimestampIntoHeap:counter atIndex:0];
     id<MTL4RenderCommandEncoder> r = [cb renderCommandEncoderWithDescriptor:p];
     REQUIRE(r, "%s: render encoder failed", w.name);
     struct Sample sample = {.width = r.tileWidth, .height = r.tileHeight};
@@ -123,7 +126,7 @@ static struct Sample encode(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cb
             instanceCount:w.instances baseInstance:(NSUInteger)i * w.instances];
     }
     [r endEncoding];
-    [cb writeTimestampIntoHeap:counter atIndex:1];
+    if (counter) [cb writeTimestampIntoHeap:counter atIndex:1];
     [cb endCommandBuffer];
 
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
@@ -137,11 +140,13 @@ static struct Sample encode(id<MTL4CommandQueue> queue, id<MTL4CommandBuffer> cb
     REQUIRE(!dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 15 * NSEC_PER_SEC)),
         "%s: GPU timeout", w.name);
     REQUIRE(!feedback.error, "%s: %s", w.name, feedback.error.description.UTF8String);
-    NSData *time = [counter resolveCounterRange:NSMakeRange(0, 2)];
-    const uint64_t *ticks = time.bytes;
-    REQUIRE(time.length == 16 && ticks[0] && ticks[1] > ticks[0] && ticks[1] != UINT64_MAX,
-        "%s: invalid GPU timestamps", w.name);
-    sample.pass_us = (ticks[1] - ticks[0]) * 1e6 / frequency;
+    if (counter) {
+        NSData *time = [counter resolveCounterRange:NSMakeRange(0, 2)];
+        const uint64_t *ticks = time.bytes;
+        REQUIRE(time.length == 16 && ticks[0] && ticks[1] > ticks[0] && ticks[1] != UINT64_MAX,
+            "%s: invalid GPU timestamps", w.name);
+        sample.pass_us = (ticks[1] - ticks[0]) * 1e6 / frequency;
+    }
     sample.buffer_us = (feedback.GPUEndTime - feedback.GPUStartTime) * 1e6;
     return sample;
 }
@@ -171,7 +176,8 @@ static uint32_t random_next(uint32_t *seed)
     return *seed;
 }
 
-static void study(id<MTLDevice> d, struct Workload w, int rounds, uint32_t seed, bool verify)
+static void study(id<MTLDevice> d, struct Workload w, int rounds, uint32_t seed, bool verify,
+                  struct tt_db *db, enum tt_mode mode)
 {
     if (![d supportsTextureSampleCount:w.samples]) {
         fprintf(stderr, "%s: %ux MSAA unavailable\n", w.name, w.samples);
@@ -214,9 +220,10 @@ static void study(id<MTLDevice> d, struct Workload w, int rounds, uint32_t seed,
     MTL4CounterHeapDescriptor *counterDesc = [MTL4CounterHeapDescriptor new];
     counterDesc.type = MTL4CounterHeapTypeTimestamp;
     counterDesc.count = 2;
-    id<MTL4CounterHeap> counter = [d newCounterHeapWithDescriptor:counterDesc error:&error];
-    uint64_t frequency = [d queryTimestampFrequency];
-    REQUIRE(queue && cb && allocator && counter && frequency, "Metal 4 timestamp setup failed");
+    bool need_counter = !db || mode == TT_LEARN;
+    id<MTL4CounterHeap> counter = need_counter ? [d newCounterHeapWithDescriptor:counterDesc error:&error] : nil;
+    uint64_t frequency = need_counter ? [d queryTimestampFrequency] : 0;
+    REQUIRE(queue && cb && allocator && (!need_counter || (counter && frequency)), "Metal 4 setup failed");
     MTLResidencySetDescriptor *residentDesc = [MTLResidencySetDescriptor new];
     id<MTLResidencySet> resident = [d newResidencySetWithDescriptor:residentDesc error:&error];
     REQUIRE(resident, "residency set: %s", error.description.UTF8String);
@@ -252,6 +259,41 @@ static void study(id<MTLDevice> d, struct Workload w, int rounds, uint32_t seed,
     }
     [resident commit];
     [queue addResidencySet:resident];
+
+    if (db) {
+        struct tt_key key = {.pipelines = tt_hash(w.name, strlen(w.name)), .draws = tt_bucket(w.draws),
+            .instances = tt_bucket((uint64_t)w.draws * w.instances),
+            .work = tt_bucket((uint64_t)w.draws * w.instances * w.quads * 6)};
+        for (unsigned i = 0; i < 8; i++) {
+            encode(queue, cb, allocator, nil, 0, pass, ps, ds, w);
+            if (w.actions == LoadStore) {
+                for (unsigned j = 0; j < w.colors; j++) pass.colorAttachments[j].loadAction = MTLLoadActionLoad;
+            }
+        }
+        unsigned ds_mask = w.depth == DepthStencil ? 3 : w.depth == Depth ? 1 : 0;
+        bool eligible = tt_pass_attachments(pass, (1u << w.colors) - 1, ds_mask, &key);
+        for (int round = 0; round < rounds; round++) {
+            @autoreleasepool {
+                uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+                struct tt_choice choice = eligible ? tt_choose(db, mode, &key, 1, now) : (struct tt_choice){0};
+                const unsigned tune_to_study[] = {0, 3, 1, 2};
+                pass.tileWidth = tile[tune_to_study[choice.side]][0];
+                pass.tileHeight = tile[tune_to_study[choice.side]][1];
+                struct Sample t = encode(queue, cb, allocator, choice.ticket ? counter : nil, frequency, pass, ps, ds, w);
+                enum tt_event event = tt_feedback(db, choice.ticket, clock_gettime_nsec_np(CLOCK_MONOTONIC),
+                    t.pass_us, tt_observed_size(t.width, t.height));
+                if (event) fprintf(stderr, "%s: trial %d choice=%u (%s)\n", w.name, round + 1,
+                    tt_lookup(db, &key, 0)->preferred, event == TT_REGRESSION ? "fallback" : "selected");
+                printf("%s,%d,%u,%u,%u,%lu,%lu,%.3f,%.3f\n", w.name, round, choice.side,
+                    choice.preferred, choice.ticket != 0, t.width, t.height, t.pass_us, t.buffer_us);
+            }
+        }
+        struct tt_class *result = eligible ? tt_lookup(db, &key, 0) : NULL;
+        fprintf(stderr, "%s: pipeline=%016llx eligible=%d preferred=%u rounds=%u evidence=%u\n",
+            w.name, (unsigned long long)key.pipelines, eligible, result ? result->preferred : 0,
+            result ? result->rounds : 0, result ? result->evidence : 0);
+        return;
+    }
 
     // Apple documents 32x16 as the maximum at 4x on Apple 10.
     unsigned arms = w.samples == 4 ? 3 : 4;
@@ -317,24 +359,43 @@ static void study(id<MTLDevice> d, struct Workload w, int rounds, uint32_t seed,
 int main(int argc, char **argv)
 {
     @autoreleasepool {
-        REQUIRE(argc <= 5, "usage: tile-study [rounds [seed [case-prefix [verify]]]]");
+        REQUIRE(argc <= 6, "usage: tile-study [rounds [seed [case-prefix [verify|learn|use|off [cache.json]]]]]");
         int rounds = argc > 1 ? atoi(argv[1]) : 41;
         uint32_t seed = argc > 2 ? (uint32_t)strtoul(argv[2], NULL, 0) : 163;
         const char *prefix = argc > 3 ? argv[3] : "";
-        bool verify = argc > 4 && !strcmp(argv[4], "verify");
+        const char *action = argc > 4 ? argv[4] : "";
+        bool verify = !strcmp(action, "verify");
+        bool tune = !strcmp(action, "learn") || !strcmp(action, "use") || !strcmp(action, "off");
+        enum tt_mode mode = !strcmp(action, "learn") ? TT_LEARN : !strcmp(action, "use") ? TT_USE : TT_OFF;
+        REQUIRE((!action[0] || verify || tune) && ((mode != TT_OFF) == (argc == 6)), "invalid study mode or cache path");
         REQUIRE(rounds > 0 && seed, "positive rounds and nonzero seed required");
         id<MTLDevice> d = MTLCreateSystemDefaultDevice();
         REQUIRE(d && [d supportsFamily:MTLGPUFamilyMetal4], "a live Metal 4 device is required");
         fprintf(stderr, "%s, %s, rounds=%d, seed=%u\n", d.name.UTF8String,
             NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String, rounds, seed);
-        puts("case,round,position,arm,encoder_tile_width,encoder_tile_height,pass_us,buffer_us");
+        struct tt_db *db = tune ? calloc(1, sizeof(*db)) : NULL;
+        REQUIRE(!tune || (db && [d supportsFamily:MTLGPUFamilyApple10]
+            && ![d supportsFamily:(MTLGPUFamily)1011]), "autotune study requires Apple 10");
+        NSString *cache = argc == 6 ? [NSString stringWithUTF8String:argv[5]] : nil;
+        NSString *compat = [NSString stringWithFormat:@"standalone | %@ | %@", d.name,
+            NSProcessInfo.processInfo.operatingSystemVersionString];
+        if (db) {
+            db->random = seed;
+            int loaded = cache ? tt_read_cache(cache, compat, db) : 0;
+            fprintf(stderr, "standalone tile tune loaded=%d mode=%s\n", loaded, action);
+            puts("case,round,arm,preferred,profiled,encoder_tile_width,encoder_tile_height,pass_us,buffer_us");
+        } else {
+            puts("case,round,position,arm,encoder_tile_width,encoder_tile_height,pass_us,buffer_us");
+        }
         bool matched = false;
         for (size_t i = 0; i < sizeof(workloads) / sizeof(*workloads); i++) {
             if (strncmp(workloads[i].name, prefix, strlen(prefix))) continue;
-            @autoreleasepool { study(d, workloads[i], rounds, seed ^ (uint32_t)i ?: 1, verify); }
+            @autoreleasepool { study(d, workloads[i], rounds, seed ^ (uint32_t)i ?: 1, verify, db, mode); }
             matched = true;
         }
         REQUIRE(matched, "no case matches '%s'", prefix);
+        if (mode == TT_LEARN) REQUIRE(tt_write_cache(cache, compat, db), "could not write tile study cache");
+        free(db);
     }
     return 0;
 }
