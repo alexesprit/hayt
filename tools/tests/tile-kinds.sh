@@ -8,9 +8,11 @@ trap 'rm -rf "$TMP"' EXIT
 
 {
     printf '#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include <os/lock.h>\ntypedef unsigned long long u64;\n'
-    sed -nE 's/^    (K_PASS|K_END_PASS|K_DRAW|K_DRAW_INDEXED|K_DRAW_MESH|K_DRAW_GEOMETRY|K_INDIRECT|K_EXPAND_RECTS_INDIRECT|K_CLEAR_RECT|K_BARRIER|K_QUERY_BEGIN|K_QUERY_END) = ([0-9]+),.*/enum { \1 = \2 };/p' "$ROOT/bridge/metal/bridge-pipelines.h"
+    sed -nE 's/^    (K_PASS|K_END_PASS|K_DRAW|K_DRAW_INDEXED|K_DRAW_MESH|K_DRAW_GEOMETRY|K_INDIRECT|K_EXPAND_RECTS_INDIRECT|K_CLEAR_RECT|K_BARRIER|K_QUERY_BEGIN|K_QUERY_END|K_RENDER_PIPELINE|K_RASTER|K_VIEWPORTS|K_SCISSORS|K_BLEND_COLOR|K_STENCIL_REF|K_ARGS|K_VERTEX_BUFFERS) = ([0-9]+),.*/enum { \1 = \2 };/p' "$ROOT/bridge/metal/bridge-pipelines.h"
     printf '#include "%s"\n' "$ROOT/bridge/metal/tile-kinds.h"
     printf '#include "%s"\n' "$ROOT/bridge/metal/tile-apple10.h"
+    printf '#import <objc/runtime.h>\n#define OBJ(x) ((__bridge id)(void *)(uintptr_t)(x))\nstatic char tt_pipeline_tag, tt_depth_tag;\n'
+    printf '#include "%s"\n' "$ROOT/bridge/metal/tile-tune-pass.h"
     printf '#include "%s"\n' "$ROOT/bridge/metal/mtl4-pass-metadata.h"
     cat <<'TEST'
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "tile-kinds: %s\n", #x); return 1; } } while (0)
@@ -77,19 +79,37 @@ int main(void)
             HEAD(K_INDIRECT, 17), 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
             HEAD(K_END_PASS, 1), HEAD(K_DRAW, 6), 0, 0, 6, 1, 0
         };
-        struct m4_pass_metadata facts = m4_collect_pass_metadata(passes, 0, 35, 7, 1, 1, 1);
+        struct m4_pass_metadata facts = m4_collect_pass_metadata(passes, 0, 35, 7, 1, 1, 1, 0);
         CHECK(facts.ended && !facts.malformed && facts.after == 29 && facts.next_indirect == 8);
         CHECK(facts.barrier && facts.queries && facts.tile_work.unsupported);
         CHECK(facts.table_draws.draws == 2 && facts.table_draws.instances == 4096);
         CHECK(tile_kind_from_draws(pass, facts.table_draws, 0) == tile_kind(pass, passes, 0, 35, 0));
         CHECK(m4_cached_tile_side(pass, facts.table_draws) == tile_kinds_side(pass, passes, 0, 35));
-        facts = m4_collect_pass_metadata(passes, 0, 28, 7, 1, 1, 1);
+        facts = m4_collect_pass_metadata(passes, 0, 28, 7, 1, 1, 1, 0);
         CHECK(!facts.ended && !facts.malformed && facts.after == 28);
-        facts = m4_collect_pass_metadata(passes, 0, 27, 7, 1, 1, 1);
+        facts = m4_collect_pass_metadata(passes, 0, 27, 7, 1, 1, 1, 0);
         CHECK(!facts.ended && facts.malformed && facts.next_indirect == 7);
-        facts = m4_collect_pass_metadata(passes, 0, 35, 7, 0, 0, 1);
+        facts = m4_collect_pass_metadata(passes, 0, 35, 7, 0, 0, 1, 0);
         CHECK(facts.ended && facts.after == 29 && !facts.queries && !facts.barrier);
         CHECK(!facts.table_draws.draws && facts.tile_work.unsupported);
+        NSObject *tagged = [NSObject new];
+        NSObject *depth_state = [NSObject new];
+        objc_setAssociatedObject(tagged, &tt_pipeline_tag, @123, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(depth_state, &tt_depth_tag, @456, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        u64 tunable[] = {
+            HEAD(K_RENDER_PIPELINE, 3), (u64)(uintptr_t)(__bridge void *)tagged, (u64)(uintptr_t)(__bridge void *)depth_state,
+            HEAD(K_DRAW, 6), MTLPrimitiveTypeTriangle, 0, 6, 4096, 0, HEAD(K_END_PASS, 1)
+        };
+        facts = m4_collect_pass_metadata(tunable, 0, 10, 0, 1, 1, 0, 1);
+        CHECK(facts.ended && !facts.tune_work.unsupported && facts.tune_work.changes == 1);
+        CHECK(facts.tune_work.elements == 24576 && facts.table_draws.instances == 4096);
+        u64 signature = facts.tune_work.signature;
+        tunable[2] = 0;
+        facts = m4_collect_pass_metadata(tunable, 0, 10, 0, 1, 1, 0, 1);
+        CHECK(!facts.tune_work.unsupported && facts.tune_work.signature != signature);
+        tunable[3] = HEAD(K_BARRIER, 6);
+        facts = m4_collect_pass_metadata(tunable, 0, 10, 0, 1, 1, 0, 1);
+        CHECK(facts.tune_work.unsupported && facts.barrier);
         uint32_t seed = 163;
         for (unsigned trial = 0; trial < 10000; trial++) {
             u64 stream[17 * 32 + 1] = {0};
@@ -128,7 +148,7 @@ int main(void)
                 }
             }
             stream[words] = HEAD(trial & 1 ? K_END_PASS : K_PASS, 1);
-            facts = m4_collect_pass_metadata(stream, 0, words + 1, 7, 1, 1, 0);
+            facts = m4_collect_pass_metadata(stream, 0, words + 1, 7, 1, 1, 0, 0);
             CHECK(facts.ended && !facts.malformed && facts.after == words + (trial & 1));
             CHECK(facts.next_indirect == next_indirect && facts.queries == queries && facts.barrier == barrier);
             CHECK(facts.table_draws.draws == draws && facts.table_draws.instances == instances);

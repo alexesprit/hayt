@@ -142,6 +142,10 @@ static int fsr4_requested(void)
 #endif
 static id<MTLResidencySet> residency;
 static void residency_totals(u64 *out_bytes, u64 *out_count);
+#if HAYT_HAVE_MTL4
+static u64 now_ns(void);
+#include "tile-tune-runtime.h"
+#endif
 #include "mtl4-pipeline.h"
 static id<MTLBuffer> ambient_cells, ambient_points;
 static BOOL ambient_unroll_ao;

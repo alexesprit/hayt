@@ -655,6 +655,7 @@ static NTSTATUS make_graphics(void *p)
                             NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 1, a->topology, 0, 0, in_n ? a->input : NULL, in_n * sizeof(a->input[0])) : nil;
                             pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_RENDER, "render-mtl4", dkey, d4, fkey, a->colors, dual, &error);
                         }
+                        tt_note_pipeline(pipeline, dkey);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
@@ -745,6 +746,7 @@ static NTSTATUS make_graphics(void *p)
                             NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 2, mx, my, mz, NULL, 0) : nil;
                             pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_MESH, "mesh-mtl4", dkey, d4, fkey, a->colors, dual, &error);
                         }
+                        tt_note_pipeline(pipeline, dkey);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
@@ -836,6 +838,7 @@ static NTSTATUS make_graphics(void *p)
                             NSData *fkey = mtl4_flex_pso_on() ? MTL4_FLEX_BASE_KEY(a, 3, 24, 24, 1, NULL, 0) : nil;
                             pipeline = mtl4_build_render_pipeline_dedup_flex(ARCHIVE_KIND_GEOM, "geom-fused-mtl4", dkey, d4, fkey, a->colors, dual, &error);
                         }
+                        tt_note_pipeline(pipeline, dkey);
                         if (pipeline && prebuild_mode()) {
                             a->build_us = (now_ns() - t) / 1000;
                             a->handle = 0;
@@ -942,6 +945,10 @@ static NTSTATUS make_depth(void *p)
         if (fg_pass_capture_enabled() && a->write && (MTLCompareFunction)a->compare != MTLCompareFunctionNever) {
             objc_setAssociatedObject(state, &fg_depth_compare_key, @((unsigned)a->compare), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
+#if HAYT_HAVE_MTL4
+        if (tt_active) objc_setAssociatedObject(state, &tt_depth_tag,
+            @(tt_hash(a, offsetof(struct depth_args, ok))), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+#endif
         a->handle = hand_out(state);
         a->ok = 1;
     }

@@ -966,9 +966,8 @@ static int gt4_pool_n = 0;
 static int gt4_live_n = 0;
 static _Atomic int gt4_cap_hit = 0;
 
-static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
+static id mtl4_gt_acquire_heap(u64 words) API_AVAILABLE(macos(26.0))
 {
-    if (gt_env_level() <= 0) return nil;
     int heavy = (words >= 1500ull);
     id h = nil;
     os_unfair_lock_lock(&gt4_pool_lock);
@@ -1002,6 +1001,11 @@ static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
     return h;
 }
 
+static id mtl4_gt_acquire(u64 words) API_AVAILABLE(macos(26.0))
+{
+    return gt_env_level() > 0 ? mtl4_gt_acquire_heap(words) : nil;
+}
+
 static void mtl4_gt_release(id h) API_AVAILABLE(macos(26.0))
 {
     if (!h) return;
@@ -1014,17 +1018,32 @@ static void mtl4_gt_release(id h) API_AVAILABLE(macos(26.0))
     os_unfair_lock_unlock(&gt4_pool_lock);
 }
 
-static void mtl4_gt_account_and_release(id h, const struct gt_rec *rec, int n) API_AVAILABLE(macos(26.0))
+static void mtl4_gt_finish(id h, const struct gt_rec *rec, int n, uint64_t ticket, int index,
+                          double buffer_us, unsigned observed) API_AVAILABLE(macos(26.0))
 {
-    if (!h) return;
+    double pass_us = 0;
     if (n > 0) {
         id<MTL4CounterHeap> ch = (id<MTL4CounterHeap>)h;
         NSData *data = [ch resolveCounterRange:NSMakeRange(0, (NSUInteger)(2 * n))];
         if (data && data.length >= (NSUInteger)(16 * n)) {
-            gt_account_timestamps((const uint64_t *)data.bytes, rec, n, 1);
+            const uint64_t *ticks = data.bytes;
+            if (rec) gt_account_timestamps(ticks, rec, n, 1);
+            if (ticket && index >= 0 && index < n && tt_frequency && isfinite(buffer_us) && buffer_us > 0) {
+                const uint64_t start = ticks[2 * index], end = ticks[2 * index + 1];
+                if (start && end > start && end != UINT64_MAX) {
+                    double measured = (end - start) * 1e6 / tt_frequency;
+                    if (measured <= buffer_us + fmax(20, buffer_us * 0.15)) pass_us = measured;
+                }
+            }
         }
     }
+    tt_complete(ticket, pass_us, observed);
     mtl4_gt_release(h);
+}
+
+static void mtl4_gt_account_and_release(id h, const struct gt_rec *rec, int n) API_AVAILABLE(macos(26.0))
+{
+    if (h) mtl4_gt_finish(h, rec, n, 0, 0, 0, 0);
 }
 
 // --- Argument table factory & init ---

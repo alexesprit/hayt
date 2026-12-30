@@ -23,6 +23,7 @@
 
 #include "barrier-chains.h"
 #include "tile-apple10.h"
+#include "tile-tune-pass.h"
 #include "mtl4-pass-metadata.h"
 
 static void mtl4_dispatch_clamp_batch(
@@ -434,8 +435,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #endif
         const int tile_profile = tile_survey();
         const enum tile_apple10_mode tile_study = tile_profile ? TILE_APPLE10_OFF : tile_apple10_mode(gpu_family);
-        const int tile_scan = m4_tile_scan_on(gpu_family);
+        const enum tt_mode tune_mode = tile_profile || tile_study || gt_split ? TT_OFF : tt_active;
+        const int tile_scan = tune_mode || m4_tile_scan_on(gpu_family);
         const int scan_table_tiles = tile_scan && (tile_profile || tile_kinds_on());
+        const uint64_t tune_now = tune_mode == TT_LEARN ? now_ns() : 0;
+        static unsigned tune_submits;
+        if (tune_mode && !(tune_submits++ & 63u)) tt_maintenance(tune_now ? tune_now : now_ns());
 
         static int serial_compute = -1;
         if (serial_compute < 0) {
@@ -656,6 +661,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 
         // GPU timestamp profiler state for this CB.
         id gt4_heap = mtl4_gt_acquire(a->words);
+        uint64_t tune_ticket = 0;
+        int tune_index = -1, tune_sampled = 0;
+        unsigned tune_skipped = 0, tune_observed = 0;
         struct gt_rec gt_rec[GT_MAX];
         int gt_n = 0;
         struct gt_rec *gt_cur = NULL;
@@ -826,7 +834,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             } \
         } \
         if (profile_cpu) atomic_fetch_add(&enc_compute, 1); \
-        if (gt4_heap && gt_n < GT_MAX) { \
+        if (gt_level && gt4_heap && gt_n < GT_MAX) { \
             [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)]; \
             gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE(); \
             gt_cur->kind = 0; \
@@ -954,8 +962,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
     NSMutableArray<void (^)(int)> *_mid_post = cb_post_done; cb_post_done = nil; \
     id _mid_gth = gt4_heap; gt4_heap = nil; \
     int _mid_gtn = gt_n; gt_n = 0; gt_cur = NULL; \
+    uint64_t _mid_tune = tune_ticket; tune_ticket = 0; \
+    int _mid_tune_index = tune_index; tune_index = -1; \
+    unsigned _mid_tune_observed = tune_observed; tune_observed = 0; \
     struct gt_rec *_mid_gtr = NULL; \
-    if (_mid_gth && _mid_gtn > 0) { \
+    if (gt_level && _mid_gth && _mid_gtn > 0) { \
         _mid_gtr = malloc((size_t)_mid_gtn * sizeof(struct gt_rec)); \
         if (_mid_gtr) memcpy(_mid_gtr, gt_rec, (size_t)_mid_gtn * sizeof(struct gt_rec)); \
     } \
@@ -970,13 +981,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         mtl4_note_q4_done(_mid_qgen, _done_ns); \
         int _fb_ok = (fb.error == nil); \
         if (fb.error) { \
+            if (tune_mode) tt_gpu_fault(); \
             if (error_word) atomic_fetch_add(error_word, 1); \
             drain_shared_wake_all(); \
             mtl4_note_fault_gen("mid_cb", 0, _mid_qgen, fb.error); \
         } else if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0) { \
             atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9)); \
         } \
-        if (_mid_gth) mtl4_gt_account_and_release(_mid_gth, _mid_gtr, _mid_gtr ? _mid_gtn : 0); \
+        if (_mid_gth) mtl4_gt_finish(_mid_gth, _mid_gtr, _fb_ok && (_mid_gtr || _mid_tune) ? _mid_gtn : 0, \
+            _mid_tune, _mid_tune_index, (fb.GPUEndTime - fb.GPUStartTime) * 1e6, _mid_tune_observed); \
         free(_mid_gtr); \
         if (_mid_post) { for (void (^blk)(int) in _mid_post) blk(_fb_ok); } \
         if (_mid_unres) { for (id<MTLAllocation> _al in _mid_unres) unresident(_al); } \
@@ -1306,7 +1319,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             if (occ_split_resume || occ_pass_has_queries(w, peek, a->words)) {
                                 occ_attach_scratch(&occ, reopen, &cb_retain);
                             }
-                            if (gt4_heap && gt_n < GT_MAX) {
+                            if (gt_level && gt4_heap && gt_n < GT_MAX) {
                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                 gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                                 gt_cur->kind = 1; gt_cur->w = (uint32_t)saved_pw; gt_cur->h = (uint32_t)saved_ph;
@@ -2358,8 +2371,9 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 M4_END_CE4();
                 // Find Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.
                 const int tile_candidate = tile_study && tile_apple10_shape(o);
+                const int tune_candidate = tune_mode && o[50] <= 1 && o[51] <= 1;
                 const struct m4_pass_metadata facts = m4_collect_pass_metadata(w, at + len, a->words, indirect_seen,
-                    tile_scan, scan_table_tiles, tile_candidate);
+                    tile_scan, scan_table_tiles || tune_candidate, tile_candidate, tune_candidate);
                 const int use_tile_scan = tile_scan && !facts.malformed;
                 BOOL will_split = (!use_tile_scan || facts.barrier) && mtl4_pass_has_inpass_split(w, at + len, a->words);
                 u64 pass1_after_end = facts.after;
@@ -2455,6 +2469,34 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         side = tile_study == TILE_APPLE10_16 ? 2 : 3;
                     }
                 }
+                uint64_t probe = 0;
+                if (tune_mode) {
+                    struct tt_key key = {.pipelines = tt_mix(facts.tune_work.signature, facts.tune_work.draw_flags),
+                        .draws = tt_bucket(facts.table_draws.draws), .instances = tt_bucket(facts.table_draws.instances),
+                        .work = tt_bucket(facts.tune_work.elements), .indirect = tt_bucket(facts.tune_work.indirect),
+                        .baseline = (uint8_t)side};
+                    unsigned colors = 0;
+                    if (tune_candidate && facts.ended && use_tile_scan && !facts.tune_work.unsupported
+                        && !will_split && !chain_extra && !has_queries && key.draws && facts.tune_work.changes) {
+                        for (unsigned i = 0; i < 8; i++) colors |= (unsigned)(o[i * 5] != 0) << i;
+                        unsigned depth_stencil = (o[40] != 0) | (unsigned)(o[44] != 0) << 1;
+                        if (tt_pass_attachments(rpd4, colors, depth_stencil, &key)) {
+                            os_unfair_lock_lock(&tt_lock);
+                            struct tt_choice choice = tt_choose(&tt_live, tune_mode, &key, !tune_sampled && gt_n < GT_MAX, tune_now);
+                            os_unfair_lock_unlock(&tt_lock);
+                            if (choice.ticket && !gt4_heap) gt4_heap = mtl4_gt_acquire_heap(a->words);
+                            if (choice.ticket && !gt4_heap) {
+                                tt_complete(choice.ticket, 0, 0);
+                                choice.side = choice.preferred;
+                            } else if (choice.ticket) {
+                                probe = tune_ticket = choice.ticket;
+                                tune_index = gt_n;
+                                tune_sampled = 1;
+                            }
+                            side = choice.side;
+                        } else tune_skipped++;
+                    } else tune_skipped++;
+                }
                 tile_set(rpd4, side);
                 if (has_queries) {
                     occ_attach_scratch(&occ, rpd4, &cb_retain);
@@ -2463,7 +2505,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 in_merged_gap = 0;
                 merged_final_o = last_pass_o;
                 merged_final_dc = dc_mask;
-                if (gt4_heap && gt_n < GT_MAX) {
+                if ((gt_level || probe) && gt4_heap && gt_n < GT_MAX) {
                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49]; gt_cur->survey = survey;
@@ -2472,6 +2514,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 r4 = [cb4 renderCommandEncoderWithDescriptor:rpd4];
                 if (!r4) { ok = 0; break; }
+                if (probe) tune_observed = tt_observed_size(r4.tileWidth, r4.tileHeight);
                 M4_RESET_R();
                 pass_pulled_slot = pass1_pull_slot;
                 [r4 waitForFence:mtl4_fence beforeEncoderStages:M4_ALL_RENDER];
@@ -3866,7 +3909,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             ff.outputResMV = (uflags & 0x2ull) != 0;
                             ff.jitteredMV = (uflags & 0x4ull) != 0;
                             ff.autoExposure = ff.exposure == nil;
-                            if (gt4_heap && gt_n < GT_MAX) {
+                            if (gt_level && gt4_heap && gt_n < GT_MAX) {
                                 [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                 gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                                 gt_cur->kind = 0; gt_cur->calls = 1;
@@ -4017,7 +4060,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 ts4.reset = (reset || just_created) ? YES : NO;
                                 mtl4_sync_before_fx(cb4);
                                 ts4.fence = mtl4_fence;
-                                if (gt4_heap && gt_n < GT_MAX) {
+                                if (gt_level && gt4_heap && gt_n < GT_MAX) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                                     gt_cur->kind = 0; gt_cur->calls = 1;
@@ -4439,7 +4482,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 ss4.inputContentHeight = in_h;
                                 mtl4_sync_before_fx(cb4);
                                 ss4.fence = mtl4_fence;
-                                if (gt4_heap && gt_n < GT_MAX) {
+                                if (gt_level && gt4_heap && gt_n < GT_MAX) {
                                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
                                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                                     gt_cur->kind = 0; gt_cur->calls = 1;
@@ -4645,6 +4688,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         free(pull_ind);
         free(pull_dir);
         free(rect_offs);
+        if (tune_skipped) {
+            os_unfair_lock_lock(&tt_lock);
+            tt_live.ineligible += tune_skipped;
+            os_unfair_lock_unlock(&tt_lock);
+        }
 
         if (!ok) {
             if (cb_open) [cb4 endCommandBuffer];
@@ -4655,6 +4703,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (event) hg_tell(q4, event, err_serial);
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
+            tt_complete(tune_ticket, 0, 0);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
             if (cb_open) dispatch_semaphore_signal(mtl4_sem[slot]);
             a->bad = at;
@@ -4674,8 +4723,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         dispatch_semaphore_t done_sem = mtl4_sem[slot];
         id done_gth = gt4_heap;
         int done_gtn = gt_n;
+        uint64_t done_tune = tune_ticket;
+        int done_tune_index = tune_index;
+        unsigned done_tune_observed = tune_observed;
         struct gt_rec *done_gtr = NULL;
-        if (done_gth && done_gtn > 0) {
+        if (gt_level && done_gth && done_gtn > 0) {
             done_gtr = malloc((size_t)done_gtn * sizeof(struct gt_rec));
             if (done_gtr) memcpy(done_gtr, gt_rec, (size_t)done_gtn * sizeof(struct gt_rec));
         }
@@ -4693,13 +4745,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
             mtl4_note_q4_done(cb_qgen, done_ns);
             int fb_ok = (fb.error == nil);
             if (fb.error) {
+                if (tune_mode) tt_gpu_fault();
                 if (error_word) atomic_fetch_add(error_word, 1);
                 mtl4_note_fault_gen("submit", serial, cb_qgen, fb.error);
             } else {
                 if (gpu_word && fb.GPUEndTime > fb.GPUStartTime && (fb.GPUEndTime - fb.GPUStartTime) < 60.0)
                     atomic_fetch_add(gpu_word, (u64)((fb.GPUEndTime - fb.GPUStartTime) * 1e9));
             }
-            if (done_gth) mtl4_gt_account_and_release(done_gth, done_gtr, done_gtr ? done_gtn : 0);
+            if (done_gth) mtl4_gt_finish(done_gth, done_gtr, fb_ok && (done_gtr || done_tune) ? done_gtn : 0,
+                done_tune, done_tune_index, (fb.GPUEndTime - fb.GPUStartTime) * 1e6, done_tune_observed);
             free(done_gtr);
             if (cb_post_done) { for (void (^blk)(int) in cb_post_done) blk(fb_ok); }
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }

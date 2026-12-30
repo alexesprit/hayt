@@ -4,11 +4,12 @@ struct m4_pass_metadata {
     u64 after, next_indirect;
     struct tile_apple10_work tile_work;
     struct tile_draw_counts table_draws;
+    struct tt_pass_work tune_work;
     int ended, malformed, barrier, queries;
 };
 
 static inline struct m4_pass_metadata m4_collect_pass_metadata(
-    const u64 *w, u64 from, u64 words, u64 indirect_seen, int extra, int table_tiles, int apple10_tiles)
+    const u64 *w, u64 from, u64 words, u64 indirect_seen, int extra, int table_tiles, int apple10_tiles, int tune_tiles)
 {
     struct m4_pass_metadata facts = {.after = words, .next_indirect = indirect_seen};
     for (u64 i = from; i < words;) {
@@ -26,6 +27,7 @@ static inline struct m4_pass_metadata m4_collect_pass_metadata(
             if (table_tiles) tile_count_draw(&facts.table_draws, k, len, w + i);
         }
         if (apple10_tiles) tile_apple10_count(&facts.tile_work, k, len, w + i);
+        if (tune_tiles) tt_collect_command(&facts.tune_work, k, len, w + i);
         i += len;
     }
     return facts;

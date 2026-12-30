@@ -812,6 +812,11 @@ static void init_cache(const char *given, BOOL archive_write)
         return;
     }
     archive_root = root;
+#if HAYT_HAVE_MTL4
+    if (!prebuild_mode()) {
+        if (@available(macOS 26.0, *)) tt_open_cache(root, device, gpu_family);
+    }
+#endif
 
     dispatch_qos_class_t qos = prebuild_mode() ? QOS_CLASS_USER_INITIATED : QOS_CLASS_UTILITY;
     dispatch_queue_attr_t qa = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, qos, 0);

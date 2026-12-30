@@ -1273,6 +1273,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TILE_SURVEY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_APPLE10", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_SCAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_TUNE", category: SettingCategory::DiagnosticOrExperimental, default_value: "off", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_OCCLUSION", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SUPEROPT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_LDS_WAITS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
@@ -3857,6 +3858,7 @@ mod tests {
                             if gpu_family >= 10 && ram_gb <= 24 { "1" } else { "0" }
                         );
                         // Invariant 15: Opt-in experiments stay off by default
+                        assert_eq!(resolved.get("HAYT_METAL_TILE_TUNE"), "off");
                         for key in [
                             "HAYT_PRO_LOOK",
                             "HAYT_FULL_REFLECTIONS",
