@@ -22,6 +22,7 @@
 #define M4_ALL_RENDER (MTLStageVertex | MTLStageFragment | MTLStageObject | MTLStageMesh)
 
 #include "barrier-chains.h"
+#include "tile-apple10.h"
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -430,6 +431,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int batch_indices = rt_index_enabled() && rt_overlap && !rt_split && !gt_level &&
             !profile_cpu && !error_encoders();
 #endif
+        const int tile_profile = tile_survey();
+        const enum tile_apple10_mode tile_study = tile_profile ? TILE_APPLE10_OFF : tile_apple10_mode(gpu_family);
 
         static int serial_compute = -1;
         if (serial_compute < 0) {
@@ -2354,12 +2357,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 // Find Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.
                 u64 pass1_after_end = a->words;
                 u64 scan_ind = indirect_seen;
+                struct tile_apple10_work tile_work = {0};
+                const int tile_inspect = tile_study == TILE_APPLE10_INSPECT;
+                const int tile_candidate = tile_study && (!will_split || tile_inspect) && tile_apple10_shape(o);
                 for (u64 pi = at + len; pi < a->words;) {
                     u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
-                    if (!pl || pl > a->words - pi) break;
+                    if (!pl || pl > a->words - pi) { tile_work.unsupported = 1; break; }
                     if (pk == K_END_PASS) { pass1_after_end = pi + pl; break; }
                     if (pk == K_PASS) { pass1_after_end = pi; break; }
                     if (pk == K_INDIRECT && pl == 17) scan_ind++;
+                    if (tile_candidate) tile_apple10_count(&tile_work, pk, pl, w + pi);
                     pi += pl;
                 }
                 u64 chain_extra = 0, last_after_end = pass1_after_end;
@@ -2424,9 +2431,27 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     ? mtl4_lookahead_pass_store(last_pass_o, w, last_after_end, a->words)
                     : 0;
                 MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, last_pass_o, dc_mask, profile_cpu);
-                const uint32_t survey = tile_survey() ? tile_kind(o, w, at + len, a->words) : 0;
-                tile_set(rpd4, survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words));
-                if (occ_pass_has_queries(w, at + len, a->words)) {
+                uint32_t survey = tile_profile ? tile_kind(o, w, at + len, a->words) : 0;
+                uint32_t side = survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words);
+                const int has_queries = occ_pass_has_queries(w, at + len, a->words);
+                const int tile_work_ok = tile_candidate && !will_split && !chain_extra && !has_queries
+                    && !tile_work.unsupported && tile_work.instances >= 4096;
+                if ((tile_work_ok || (tile_candidate && tile_inspect))
+                    && tile_apple10_attachments(rpd4, o, tile_work, tile_inspect, tile_work_ok) && tile_work_ok) {
+                    if (tile_study == TILE_APPLE10_AB && gt_level == 1 && gt4_heap && gt_n < GT_MAX) {
+                        // Randomize eligible encoders under submit_lock. The first arm
+                        // preserves the ordinary table/default choice, including zero.
+                        static uint32_t seed = 163;
+                        seed = seed * 1664525u + 1013904223u;
+                        uint32_t arm = 1u + (uint32_t)(((u64)seed * 3) >> 32);
+                        survey = arm | 3u << 2 | tile_bits(tile_work.draws) << 7 | tile_bits(tile_work.instances) << 12;
+                        if (arm != 1) side = arm;
+                    } else if (tile_study == TILE_APPLE10_16 || tile_study == TILE_APPLE10_32X16) {
+                        side = tile_study == TILE_APPLE10_16 ? 2 : 3;
+                    }
+                }
+                tile_set(rpd4, side);
+                if (has_queries) {
                     occ_attach_scratch(&occ, rpd4, &cb_retain);
                 }
                 merged_passes_remaining = chain_extra;

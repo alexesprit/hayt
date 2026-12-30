@@ -8,8 +8,9 @@ trap 'rm -rf "$TMP"' EXIT
 
 {
     printf '#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include <os/lock.h>\ntypedef unsigned long long u64;\n'
-    sed -nE 's/^    (K_PASS|K_END_PASS|K_DRAW|K_DRAW_INDEXED|K_DRAW_MESH|K_DRAW_GEOMETRY|K_INDIRECT) = ([0-9]+),.*/enum { \1 = \2 };/p' "$ROOT/bridge/metal/bridge-pipelines.h"
+    sed -nE 's/^    (K_PASS|K_END_PASS|K_DRAW|K_DRAW_INDEXED|K_DRAW_MESH|K_DRAW_GEOMETRY|K_INDIRECT|K_EXPAND_RECTS_INDIRECT|K_CLEAR_RECT|K_BARRIER) = ([0-9]+),.*/enum { \1 = \2 };/p' "$ROOT/bridge/metal/bridge-pipelines.h"
     printf '#include "%s"\n' "$ROOT/bridge/metal/tile-kinds.h"
+    printf '#include "%s"\n' "$ROOT/bridge/metal/tile-apple10.h"
     cat <<'TEST'
 #define CHECK(x) do { if (!(x)) { fprintf(stderr, "tile-kinds: %s\n", #x); return 1; } } while (0)
 #define HEAD(k, l) ((u64)(k) | (u64)(l) << 16)
@@ -22,8 +23,59 @@ int main(void)
         CHECK(tile_kinds_side(pass, two, 0, 13) == 2);
         pass[0] = 1;
         CHECK(tile_kinds_side(pass, two, 0, 13) == 0);
+        pass[5] = 2; pass[10] = 3;
+        pass[48] = 216; pass[49] = 136;
+        CHECK(tile_apple10_shape(pass));
+        pass[48] = 256; pass[49] = 160;
+        CHECK(tile_apple10_shape(pass));
+        pass[48] = 272;
+        CHECK(!tile_apple10_shape(pass));
+        pass[48] = 240; pass[49] = 136;
+        pass[40] = 1;
+        CHECK(!tile_apple10_shape(pass));
+        pass[40] = 0; pass[44] = 1;
+        CHECK(!tile_apple10_shape(pass));
+        pass[44] = 0; pass[50] = 4;
+        CHECK(!tile_apple10_shape(pass));
+        pass[50] = 1; pass[51] = 2;
+        CHECK(!tile_apple10_shape(pass));
+        pass[51] = 1; pass[15] = 4;
+        CHECK(!tile_apple10_shape(pass));
+        pass[15] = 0;
+        const u64 direct[] = { HEAD(K_DRAW, 6), MTLPrimitiveTypeTriangle, 0, 6, 4096, 0 };
+        const u64 indexed[] = { HEAD(K_DRAW_INDEXED, 9), MTLPrimitiveTypeTriangleStrip, 4, 0, 1, 0, 8192, 0, 0 };
+        struct tile_apple10_work work = {0};
+        tile_apple10_count(&work, K_DRAW, 6, direct);
+        tile_apple10_count(&work, K_DRAW_INDEXED, 9, indexed);
+        CHECK(!work.unsupported && work.draws == 2 && work.instances == 12288);
+        tile_apple10_count(&work, K_DRAW_INDEXED, 9, indexed);
+        CHECK(work.unsupported && work.instances == 12288);
+        work = (struct tile_apple10_work){0};
+        tile_apple10_count(&work, K_DRAW, 2, direct);
+        CHECK(work.unsupported);
+        work = (struct tile_apple10_work){0};
+        tile_apple10_count(&work, K_INDIRECT, 1, direct);
+        CHECK(work.unsupported);
         id<MTLDevice> d = MTLCreateSystemDefaultDevice();
         if (!d) { puts("tile-kinds: no Metal device, table only"); return 0; }
+        if (@available(macOS 26.0, *)) {
+            MTL4RenderPassDescriptor *desc = [MTL4RenderPassDescriptor new];
+            MTLTextureDescriptor *color = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float
+                width:240 height:136 mipmapped:NO];
+            color.usage = MTLTextureUsageRenderTarget;
+            for (int i = 0; i < 3; i++) {
+                desc.colorAttachments[i].texture = [d newTextureWithDescriptor:color];
+                desc.colorAttachments[i].loadAction = MTLLoadActionClear;
+                desc.colorAttachments[i].storeAction = MTLStoreActionStore;
+            }
+            CHECK(tile_apple10_attachments(desc, pass, work, 0, 1));
+            desc.colorAttachments[1].loadAction = MTLLoadActionDontCare;
+            CHECK(!tile_apple10_attachments(desc, pass, work, 0, 1));
+            desc.colorAttachments[1].loadAction = MTLLoadActionLoad;
+            color.pixelFormat = MTLPixelFormatRGBA8Unorm;
+            desc.colorAttachments[1].texture = [d newTextureWithDescriptor:color];
+            CHECK(!tile_apple10_attachments(desc, pass, work, 0, 1));
+        }
         NSError *e = nil;
         id<MTLLibrary> l = [d newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; struct O{float4 p[[position]];uint i[[flat]];};"
             "vertex O v(uint v[[vertex_id]],uint i[[instance_id]]){uint h=i*2654435761u;float2 c=float2(h&1023,(h>>10)&1023)/512-1;O o;"
