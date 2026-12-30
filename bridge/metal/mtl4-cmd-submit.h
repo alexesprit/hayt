@@ -439,6 +439,14 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         const int tile_scan = tune_mode || m4_tile_scan_on(gpu_family);
         const int scan_table_tiles = tile_scan && (tile_profile || tile_kinds_on());
         const uint64_t tune_now = tune_mode == TT_LEARN ? now_ns() : 0;
+        const int tune_telemetry = tune_mode && tt_live.research;
+        static uint64_t tune_schedule_serial;
+        struct tt_probe_schedule tune_schedule;
+        const struct tt_probe_schedule *schedule = NULL;
+        if (tune_mode == TT_LEARN && tt_scheduler_enabled) {
+            tune_schedule = tt_schedule(++tune_schedule_serial, a->words);
+            schedule = &tune_schedule;
+        }
         static unsigned tune_submits;
         if (tune_mode && !(tune_submits++ & 63u)) tt_maintenance(tune_now ? tune_now : now_ns());
 
@@ -663,7 +671,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         id gt4_heap = mtl4_gt_acquire(a->words);
         uint64_t tune_ticket = 0;
         int tune_index = -1, tune_sampled = 0;
+        int tune_cap_hit = 0, tune_issued = 0;
         unsigned tune_skipped = 0, tune_observed = 0;
+        unsigned tune_passes = 0, tune_accounted = 0;
+        unsigned tune_exclusions[TT_STAT_EXCLUDED_SPECIAL - TT_STAT_EXCLUDED_MALFORMED] = {0};
         struct gt_rec gt_rec[GT_MAX];
         int gt_n = 0;
         struct gt_rec *gt_cur = NULL;
@@ -1827,8 +1838,20 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 break;
             }
             case K_PASS: {
-                if (len != 53) { ok = 0; break; }
+                if (tune_telemetry) tune_passes++;
+                if (len != 53) {
+                    if (tune_telemetry) {
+                        tune_accounted++;
+                        tune_exclusions[0]++;
+                    }
+                    ok = 0;
+                    break;
+                }
                 if (in_merged_gap && r4) {
+                    if (tune_telemetry) {
+                        tune_accounted++;
+                        tune_exclusions[TT_STAT_EXCLUDED_MERGED - TT_STAT_EXCLUDED_MALFORMED]++;
+                    }
                     in_merged_gap = 0;
                     merged_passes_remaining--;
                     cur_begin = o;
@@ -2474,21 +2497,35 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     // The submit lock serializes this sampling cursor. Use the
                     // existing tuner lock to publish measurements with the lookup.
                     static unsigned tt_cpu_cursor;
-                    uint64_t classify_start = tt_live.research && !(tt_cpu_cursor++ & 1023) ? now_ns() : 0;
+                    uint64_t classify_start = tune_telemetry && !(tt_cpu_cursor++ & 1023) ? now_ns() : 0;
                     struct tt_key key = {.pipelines = tt_mix(facts.tune_work.signature, facts.tune_work.draw_flags),
                         .draws = tt_bucket(facts.table_draws.draws), .instances = tt_bucket(facts.table_draws.instances),
                         .work = tt_bucket(facts.tune_work.elements), .indirect = tt_bucket(facts.tune_work.indirect),
                         .baseline = (uint8_t)side};
-                    unsigned colors = 0;
-                    if (tune_candidate && facts.ended && use_tile_scan && !facts.tune_work.unsupported
-                        && !will_split && !chain_extra && !has_queries && key.draws && facts.tune_work.changes) {
+                    enum tt_stat excluded = TT_STAT_COUNT;
+                    if (!tune_candidate) excluded = TT_STAT_EXCLUDED_LAYER;
+                    else if (!facts.ended || !use_tile_scan) excluded = TT_STAT_EXCLUDED_MALFORMED;
+                    else if (facts.tune_work.unsupported) excluded = TT_STAT_EXCLUDED_COMMAND;
+                    else if (will_split) excluded = TT_STAT_EXCLUDED_SPLIT;
+                    else if (chain_extra) excluded = TT_STAT_EXCLUDED_MERGED;
+                    else if (has_queries) excluded = TT_STAT_EXCLUDED_QUERY;
+                    else if (!key.draws || !facts.tune_work.changes) excluded = TT_STAT_EXCLUDED_EMPTY;
+                    else {
+                        unsigned colors = 0;
                         for (unsigned i = 0; i < 8; i++) colors |= (unsigned)(o[i * 5] != 0) << i;
                         unsigned depth_stencil = (o[40] != 0) | (unsigned)(o[44] != 0) << 1;
                         if (tt_pass_attachments(rpd4, colors, depth_stencil, &key)) {
                             uint64_t classify_end = classify_start ? now_ns() : 0;
                             os_unfair_lock_lock(&tt_lock);
                             uint64_t lookup_start = classify_start ? now_ns() : 0;
-                            struct tt_choice choice = tt_choose(&tt_live, tune_mode, &key, !tune_sampled && gt_n < GT_MAX, tune_now);
+                            enum tt_probe_block block = tune_sampled ? TT_PROBE_SLOT_USED
+                                : gt_n >= GT_MAX ? TT_PROBE_COUNTER_FULL : TT_PROBE_AVAILABLE;
+                            // If no further K_PASS header fits, use the terminal
+                            // fallback even for a single encoder at stream offset zero.
+                            u64 probe_word = schedule && facts.after <= a->words && a->words - facts.after < 53
+                                ? a->words : at;
+                            struct tt_choice choice = tt_choose_at(&tt_live, tune_mode, &key, block, tune_now, schedule, probe_word);
+                            tune_cap_hit |= choice.cap_denied;
                             if (lookup_start) {
                                 tt_live.research->timing_samples++;
                                 tt_live.research->classification_ns += classify_end - classify_start;
@@ -2497,7 +2534,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             os_unfair_lock_unlock(&tt_lock);
                             if (choice.ticket && !gt4_heap) gt4_heap = mtl4_gt_acquire_heap(a->words);
                             if (choice.ticket && !gt4_heap) {
-                                tt_complete(choice.ticket, 0, 0);
+                                tt_complete_reason(choice.ticket, 0, 0, TT_STAT_DENY_HEAP);
                                 choice.side = choice.preferred;
                             } else if (choice.ticket) {
                                 probe = tune_ticket = choice.ticket;
@@ -2505,8 +2542,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                 tune_sampled = 1;
                             }
                             side = choice.side;
-                        } else tune_skipped++;
-                    } else tune_skipped++;
+                        } else excluded = TT_STAT_EXCLUDED_ATTACHMENT;
+                    }
+                    if (excluded != TT_STAT_COUNT) {
+                        tune_skipped++;
+                        if (tune_telemetry) tune_exclusions[excluded - TT_STAT_EXCLUDED_MALFORMED]++;
+                    }
+                    if (tune_telemetry) tune_accounted++;
                 }
                 tile_set(rpd4, side);
                 if (has_queries) {
@@ -2518,6 +2560,12 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 merged_final_dc = dc_mask;
                 if ((gt_level || probe) && gt4_heap && gt_n < GT_MAX) {
                     [cb4 writeTimestampIntoHeap:(id<MTL4CounterHeap>)gt4_heap atIndex:(NSUInteger)(2 * gt_n)];
+                    if (tune_telemetry && probe) {
+                        os_unfair_lock_lock(&tt_lock);
+                        tt_measurement_issued(&tt_live, probe, tune_now, tune_passes, at, a->words);
+                        os_unfair_lock_unlock(&tt_lock);
+                        tune_issued = 1;
+                    }
                     gt_cur = &gt_rec[gt_n]; memset(gt_cur, 0, sizeof(*gt_cur)); M4_GT_PRE();
                     gt_cur->kind = 1; gt_cur->w = (uint32_t)o[48]; gt_cur->h = (uint32_t)o[49]; gt_cur->survey = survey;
                 } else {
@@ -4699,9 +4747,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         free(pull_ind);
         free(pull_dir);
         free(rect_offs);
-        if (tune_skipped) {
+        if (tune_skipped || tune_passes) {
             os_unfair_lock_lock(&tt_lock);
             tt_live.ineligible += tune_skipped;
+            if (tune_telemetry) {
+                tt_record_cap_submission(tt_live.research, schedule ? schedule->lane : TT_LANE_FIXED, tune_cap_hit, tune_issued);
+                uint64_t *stats = tt_live.research->stats;
+                stats[TT_STAT_TOTAL] += tune_passes;
+                stats[TT_STAT_EXCLUDED_SPECIAL] += tune_passes - tune_accounted;
+                for (unsigned i = 0; i < sizeof(tune_exclusions) / sizeof(*tune_exclusions); i++)
+                    stats[TT_STAT_EXCLUDED_MALFORMED + i] += tune_exclusions[i];
+            }
             os_unfair_lock_unlock(&tt_lock);
         }
 
@@ -4714,7 +4770,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (event) hg_tell(q4, event, err_serial);
             }
             if (gt4_heap) mtl4_gt_release(gt4_heap);
-            tt_complete(tune_ticket, 0, 0);
+            tt_complete_reason(tune_ticket, 0, 0, TT_STAT_CANCELLED_SUBMIT);
             if (unres_list) { for (id<MTLAllocation> al in unres_list) unresident(al); }
             if (cb_open) dispatch_semaphore_signal(mtl4_sem[slot]);
             a->bad = at;

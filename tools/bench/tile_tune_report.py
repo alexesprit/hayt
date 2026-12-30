@@ -197,7 +197,7 @@ def research_exports(out, windows):
             delta["classification_ns_per_sample"] = delta["interval_classification_cpu_ns"] / samples
             delta["lookup_ns_per_sample"] = delta["interval_lookup_cpu_ns"] / samples
         occupancy = {f"sets_with_{used}_occupied_ways": count for used, count in enumerate(window.get("set_occupancy_histogram", []))}
-        summary.append({k: v for k, v in window.items() if k not in {"rows", "columns", "evictions_by_set", "omitted", "set_occupancy_histogram"}}
+        summary.append({k: v for k, v in window.items() if k not in {"rows", "columns", "evictions_by_set", "omitted", "set_occupancy_histogram", "scheduler"}}
                        | {"interval_requests": delta_frames, "interval_eligible": window["eligible"] - previous_eligible,
                           "interval_applied_gain_us": gain, "interval_ms_per_request": gain / 1000 / delta_frames if delta_frames else None,
                           "cumulative_applied_gain_us": cumulative_gain, "unkeyed_visits": unkeyed_visits,
@@ -208,6 +208,7 @@ def research_exports(out, windows):
     write_csv(out / "telemetry-windows.csv", summary)
     write_csv(out / "telemetry-classes.csv", interval_rows)
     write_csv(out / "telemetry-sets.csv", set_rows)
+    scheduler_exports(out, windows)
     ranks = [dict(key=key, pipelines=pipelines, width=width, height=height, **counts,
                   estimated_ms_per_present=counts["applied_gain_us"] / 1000 / previous_frames if previous_frames else None)
              for (key, pipelines, width, height), counts in totals.items() if counts["applied"]]
@@ -233,6 +234,65 @@ def research_exports(out, windows):
          [("At capacity", "#6d36a6", "line", points("evictions_at_capacity")),
           ("With free slots", "#a34d21", "line", points("evictions_with_free_slots"))]),
     ], elapsed)
+
+
+def scheduler_exports(out, windows):
+    counters, histograms, undermeasured = [], [], []
+    lanes, exposure, leases = [], [], []
+    latest = None
+    for window in windows:
+        scheduler = window.get("scheduler")
+        if not scheduler:
+            continue
+        identity = dict(elapsed_ms=window["end_ms"], policy=scheduler["policy"])
+        counters.append(identity | {field: scheduler[field] for field in
+                        ("live_alternates", "reload_qualified", "undermeasured_classes")})
+        for period in ("session", "window"):
+            for name, value in scheduler[period].items():
+                if isinstance(value, list):
+                    for bin_index, count in enumerate(value):
+                        histograms.append(identity | dict(period=period, histogram=name, bin=bin_index, count=count))
+                else:
+                    counters[-1][f"{period}_{name}"] = value
+            attribution = scheduler.get("attribution", {}).get(period)
+            if attribution:
+                if period == "session":
+                    latest = identity | {"attribution": attribution,
+                                         "inter_sample_interval": scheduler[period]["inter_sample_interval"],
+                                         "duration_bin_edges_ms": scheduler["duration_bin_edges_ms"]}
+                for lane, stats in attribution["lanes"].items():
+                    lanes.append(identity | dict(period=period, lane=lane) |
+                                 {key: value for key, value in stats.items() if key != "denials"} | stats["denials"])
+                for reason, stats in attribution["denial_exposure"].items():
+                    known = stats["known_baseline_cost"]
+                    candidates = dict(zip(("driver", "32x32", "16x16", "32x16"),
+                                          stats["candidate_exposures"], strict=True))
+                    exposure.append(identity | dict(period=period, reason=reason) | candidates |
+                                    {k: v for k, v in stats.items() if k != "candidate_exposures"} |
+                                    {"mean_known_baseline_us": stats["baseline_cost_sum_us"] / known if known else None})
+                for occupancy, count in enumerate(attribution["lease_occupancy"]):
+                    leases.append(identity | dict(period=period, occupancy_before_admission=occupancy,
+                                                 admission_attempts=count, peak_occupancy=attribution["lease_peak"]))
+        for group in ("live_reload_disagreements", "lost_qualification", "window_lost_qualification"):
+            counters[-1].update({f"{group}_{reason}": count for reason, count in scheduler[group].items()})
+        for values in scheduler["undermeasured"]:
+            row = dict(zip(scheduler["undermeasured_columns"], values, strict=True))
+            row["key"] = key_name(row["key"])
+            undermeasured.append(identity | row)
+    write_csv(out / "telemetry-scheduler.csv", counters)
+    write_csv(out / "telemetry-scheduler-histograms.csv", histograms)
+    write_csv(out / "telemetry-undermeasured.csv", undermeasured)
+    if latest:
+        write_csv(out / "telemetry-lanes.csv", lanes)
+        write_csv(out / "telemetry-denial-exposure.csv", exposure)
+        write_csv(out / "telemetry-round-leases.csv", leases)
+        by_lane = latest["attribution"]["lanes"]
+        latest["totals"] = {field: sum(lane[field] for lane in by_lane.values()) for field in
+                            ("opportunities", "reservations", "issues", "admission_issues", "continuation_issues",
+                             "accepted_rounds", "expired_rounds", "cap_hit_submissions", "cap_hit_without_probe",
+                             "optimized_passes", "applied_gain_us", "selected_choice_applications",
+                             "selected_choice_gain_us")}
+        (out / "telemetry-scheduler-summary.json").write_text(json.dumps(latest, indent=2) + "\n")
 
 
 def main():

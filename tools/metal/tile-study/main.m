@@ -275,11 +275,18 @@ static void study(id<MTLDevice> d, struct Workload w, int rounds, uint32_t seed,
         for (int round = 0; round < rounds; round++) {
             @autoreleasepool {
                 uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-                struct tt_choice choice = eligible ? tt_choose(db, mode, &key, 1, now) : (struct tt_choice){0};
+                struct tt_probe_schedule schedule;
+                if (db->scheduler) schedule = tt_schedule(db->step + 1, 1);
+                struct tt_choice choice = eligible ? tt_choose_at(db, mode, &key, TT_PROBE_AVAILABLE,
+                    now, db->scheduler ? &schedule : NULL, 1) : (struct tt_choice){0};
                 const unsigned tune_to_study[] = {0, 3, 1, 2};
                 pass.tileWidth = tile[tune_to_study[choice.side]][0];
                 pass.tileHeight = tile[tune_to_study[choice.side]][1];
+                tt_record_cap_submission(db->research, db->scheduler ? schedule.lane : TT_LANE_FIXED,
+                    choice.cap_denied, choice.ticket != 0);
+                if (choice.ticket) tt_measurement_issued(db, choice.ticket, now, 1, 0, 1);
                 struct Sample t = encode(queue, cb, allocator, choice.ticket ? counter : nil, frequency, pass, ps, ds, w);
+                if (choice.ticket) tt_count(db->research, TT_STAT_GPU_CALLBACK);
                 enum tt_event event = tt_feedback(db, choice.ticket, clock_gettime_nsec_np(CLOCK_MONOTONIC),
                     t.pass_us, tt_observed_size(t.width, t.height));
                 if (event) fprintf(stderr, "%s: trial %d choice=%u (%s)\n", w.name, round + 1,
@@ -383,6 +390,13 @@ int main(int argc, char **argv)
             NSProcessInfo.processInfo.operatingSystemVersionString];
         if (db) {
             db->random = seed;
+            const char *scheduler = getenv("HAYT_METAL_TILE_SCHEDULER"), *telemetry = getenv("HAYT_METAL_TILE_TELEMETRY");
+            if (mode == TT_LEARN && scheduler && !strcmp(scheduler, "1"))
+                REQUIRE(tt_enable_scheduler(db), "could not allocate tile scheduler");
+            if (mode != TT_OFF && telemetry && !strcmp(telemetry, "1")) {
+                db->research = calloc(1, sizeof(*db->research));
+                REQUIRE(db->research, "could not allocate tile telemetry");
+            }
             int loaded = cache ? tt_read_cache(cache, compat, db) : 0;
             fprintf(stderr, "standalone tile tune loaded=%d mode=%s capacity=%u ways=%u\n", loaded, action, db->capacity, db->ways);
             puts("case,round,arm,preferred,profiled,encoder_tile_width,encoder_tile_height,pass_us,buffer_us");
@@ -397,6 +411,22 @@ int main(int argc, char **argv)
         }
         REQUIRE(matched, "no case matches '%s'", prefix);
         if (mode == TT_LEARN) REQUIRE(tt_write_cache(cache, compat, db), "could not write tile study cache");
+        if (db && db->research) {
+            static const char *lanes[] = {"fixed", "discovery", "value"};
+            unsigned long long issues = 0, accepted = 0;
+            for (unsigned i = 0; i < TT_LANE_COUNT; i++) {
+                const struct tt_lane_stats *lane = &db->research->schedule_window.lane[i];
+                unsigned long long opened = lane->stats[TT_LANE_STAT_NEW_ISSUED], continued = lane->stats[TT_LANE_STAT_CONT_ISSUED];
+                issues += opened + continued;
+                accepted += lane->stats[TT_LANE_STAT_ACCEPTED];
+                fprintf(stderr, "tile-study telemetry lane=%s opportunities=%llu admission=%llu continuation=%llu accepted=%llu applied_gain_us=%.3f\n",
+                    lanes[i], (unsigned long long)lane->stats[TT_LANE_STAT_OPPORTUNITIES], opened, continued,
+                    (unsigned long long)lane->stats[TT_LANE_STAT_ACCEPTED], lane->applied_gain_us);
+            }
+            REQUIRE(issues == db->probes && issues == db->research->stats[TT_STAT_ISSUED]
+                && accepted == db->research->accepted, "tile telemetry did not reconcile");
+            free(db->research);
+        }
         if (db) tt_destroy(db);
     }
     return 0;

@@ -1279,6 +1279,8 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TILE_ADMISSION", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_RETENTION", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_TELEMETRY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_SCHEDULER", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_STORE", category: SettingCategory::DiagnosticOrExperimental, default_value: "", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_OCCLUSION", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SUPEROPT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_LDS_WAITS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
@@ -3875,6 +3877,7 @@ mod tests {
                             "HAYT_METAL_TILE_APPLE10",
                             "HAYT_METAL_TILE_SCAN",
                             "HAYT_METAL_TILE_TELEMETRY",
+                            "HAYT_METAL_TILE_SCHEDULER",
                         ] {
                             assert_eq!(resolved.get(key), "0", "expected {key}=0 by default");
                         }
@@ -4206,12 +4209,15 @@ mod tests {
         non_shader_env.insert("HAYT_OUTPUT".to_owned(), "3840x2160".to_owned());
         non_shader_env.insert("HAYT_METAL_STATS".to_owned(), "1".to_owned());
         non_shader_env.insert("HAYT_SHADER_CAPTURE".to_owned(), "capture.bin".to_owned());
+        non_shader_env.insert("HAYT_METAL_TILE_STORE".to_owned(), "/example/tile-tuning".to_owned());
         let non_shader = resolve(&ResolveInput {
             explicit_env: non_shader_env,
             ..Default::default()
         });
         assert_eq!(base.get("HAYT_SHADER_CAPTURE"), "");
         assert_eq!(non_shader.get("HAYT_SHADER_CAPTURE"), "capture.bin");
+        assert_eq!(base.get("HAYT_METAL_TILE_STORE"), "");
+        assert_eq!(non_shader.get("HAYT_METAL_TILE_STORE"), "/example/tile-tuning");
         assert_eq!(base.shader_option_bitmask(), non_shader.shader_option_bitmask());
 
         let mut shader_env = BTreeMap::new();

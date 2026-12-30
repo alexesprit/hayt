@@ -1,7 +1,5 @@
 // Session controls and persistence for the Metal 4 Apple 10 tile tuner.
-#include <sys/file.h>
-#include <sys/sysctl.h>
-#include "tile-tune-store.h"
+#include "tile-tune-policy.h"
 
 static char tt_pipeline_tag, tt_depth_tag;
 static enum tt_mode tt_active;
@@ -14,6 +12,7 @@ static uint64_t tt_last_report, tt_last_save, tt_feedback_ns;
 static uint64_t tt_frequency;
 static unsigned tt_reported_changes;
 static int tt_save_pending;
+static int tt_scheduler_enabled;
 
 #include "tile-tune-report.h"
 
@@ -45,7 +44,7 @@ static void tt_save(void)
     snapshot.classes = classes;
     tt_live.changed = 0;
     os_unfair_lock_unlock(&tt_lock);
-    BOOL ok = tt_write_cache(tt_path, tt_compat, &snapshot);
+    BOOL ok = tt_policy_publish(tt_path, tt_cache_bytes(tt_compat, &snapshot), NO);
     free(classes);
     os_unfair_lock_lock(&tt_lock);
     if (ok) tt_live.save_count++;
@@ -65,22 +64,20 @@ static void tt_open_cache(NSString *root, id<MTLDevice> gpu, int family) API_AVA
 {
     enum tt_mode requested = tt_requested();
     if (!requested || family != 1010 || ![gpu supportsFamily:MTLGPUFamilyMetal4]) return;
-    char model[128] = {0};
-    size_t n = sizeof(model);
-    if (sysctlbyname("hw.model", model, &n, NULL, 0)) model[0] = 0;
-    tt_compat = [NSString stringWithFormat:@"bridge Apple 10 | %@ | %s | %@ | %@",
-        gpu.name, model, NSProcessInfo.processInfo.operatingSystemVersionString, root.lastPathComponent];
-    tt_path = [root stringByAppendingPathComponent:@"render-tile-tuning-compact.json"];
+    const char *override = getenv("HAYT_METAL_TILE_STORE");
+    NSString *store = override && *override ? [NSString stringWithUTF8String:override]
+        : tt_policy_default_store(root);
+    NSString *directory = tt_policy_directory(store, root);
+    NSString *legacy = tt_legacy_compatibility(root, gpu);
+    tt_compat = tt_policy_compatibility(legacy);
+    tt_path = [directory stringByAppendingPathComponent:TT_POLICY_FILE];
     if (requested == TT_LEARN && !(tt_frequency = [gpu queryTimestampFrequency])) {
         requested = TT_USE;
         fprintf(stderr, "hayt_metal: tile tune has no GPU timestamp frequency, using read-only mode\n");
     }
     if (requested == TT_LEARN) {
-        NSString *lock_path = [root stringByAppendingPathComponent:@"render-tile-tuning.lock"];
-        tt_file_lock = open(lock_path.fileSystemRepresentation, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
-        if (tt_file_lock < 0 || flock(tt_file_lock, LOCK_EX | LOCK_NB)) {
-            if (tt_file_lock >= 0) close(tt_file_lock);
-            tt_file_lock = -1;
+        tt_file_lock = directory ? tt_policy_lock(directory) : -1;
+        if (tt_file_lock < 0) {
             requested = TT_USE;
             fprintf(stderr, "hayt_metal: tile tune cache writer unavailable, using read-only mode\n");
         }
@@ -90,21 +87,30 @@ static void tt_open_cache(NSString *root, id<MTLDevice> gpu, int family) API_AVA
         fprintf(stderr, "hayt_metal: tile tune cache allocation failed\n");
         return;
     }
-    NSString *seed_path = tt_path;
-    if (![[NSFileManager defaultManager] fileExistsAtPath:tt_path])
-        seed_path = [root stringByAppendingPathComponent:@"render-tile-tuning.json"];
-    int loaded = tt_read_cache(seed_path, tt_compat, &tt_live);
+    struct tt_policy_result policy = tt_policy_load(directory, root, legacy, &tt_live, requested == TT_LEARN);
+    if (requested == TT_LEARN && (policy.status == TT_POLICY_UNREADABLE
+        || policy.status == TT_POLICY_INCOMPATIBLE || policy.import_failed)) {
+        close(tt_file_lock);
+        tt_file_lock = -1;
+        requested = TT_USE;
+    }
     tt_active = requested;
+    const char *scheduler = getenv("HAYT_METAL_TILE_SCHEDULER");
+    if (requested == TT_LEARN && scheduler && !strcmp(scheduler, "1")) {
+        tt_scheduler_enabled = tt_enable_scheduler(&tt_live);
+        if (!tt_scheduler_enabled) fprintf(stderr, "hayt_metal: tile scheduler allocation failed, using fixed order\n");
+    }
     if (tt_active == TT_LEARN) {
         tt_live.random = arc4random();
         tt_queue = dispatch_queue_create("hayt.metal.tile_tune_save", DISPATCH_QUEUE_SERIAL);
         atexit(tt_save_at_exit);
     }
-    fprintf(stderr, "hayt_metal: tile tune %s loaded=%d cache=%s capacity=%u ways=%u admission=%d retention=%d (candidate mask: driver/32x32/16x16/32x16)\n",
-        tt_active == TT_LEARN ? "learn" : "use", loaded, tt_path.UTF8String, tt_live.capacity, tt_live.ways,
-        tt_live.probation != NULL, tt_live.value_retention);
-    if (loaded > 0 && ![seed_path isEqual:tt_path])
-        fprintf(stderr, "hayt_metal: tile tune read legacy seed %s\n", seed_path.UTF8String);
+    fprintf(stderr, "hayt_metal: tile tune %s loaded=%u cache=%s capacity=%u ways=%u admission=%d retention=%d scheduler=%s (candidate mask: driver/32x32/16x16/32x16)\n",
+        tt_active == TT_LEARN ? "learn" : "use", tt_live.resident, tt_path.UTF8String ?: "(invalid store path)", tt_live.capacity, tt_live.ways,
+        tt_live.probation != NULL, tt_live.value_retention, tt_scheduler_enabled ? "reserved" : "fixed");
+    fprintf(stderr, "hayt_metal: tile tune storage status=%s source=%s valid_rows=%u rejected_rows=%u retained=%u migration_failed=%d writable=%d\n",
+        tt_policy_status_name(policy.status), policy.status == TT_POLICY_MISSING ? "none" : policy.from_legacy ? "archive" : "store",
+        policy.rows, policy.rejected, tt_live.resident, policy.import_failed, tt_active == TT_LEARN);
     tt_research_open();
 }
 
@@ -116,12 +122,20 @@ static void tt_note_pipeline(id pipeline, NSData *dedup_key)
 }
 
 // Called outside GPU profiling locks, and never acquires submit_lock.
-static void tt_complete(uint64_t ticket, double us, unsigned observed)
+static void tt_complete_reason(uint64_t ticket, double us, unsigned observed, enum tt_stat reason)
 {
     if (!ticket) return;
     uint64_t now = now_ns();
     os_unfair_lock_lock(&tt_lock);
     struct tt_class *c = tt_ticket_class(&tt_live, ticket);
+    struct tt_research *research = tt_live.research;
+    if (research && reason == TT_STAT_DENY_HEAP && c) {
+        unsigned slot = (unsigned)(c - tt_live.classes);
+        enum tt_probe_lane lane = research->probe_trace[slot].reservation_lane;
+        tt_record_denial(research, lane, reason, &c->key, c);
+        tt_research_choice(research, &research->slots[slot], c, lane, 0);
+    } else tt_count(research, reason);
+    if (c && research && reason != TT_STAT_GPU_CALLBACK) research->issue_ns[c - tt_live.classes] = 0;
     enum tt_event change = tt_feedback(&tt_live, ticket, now, us, observed);
     if (change && tt_reported_changes++ < 12) {
         fprintf(stderr, "hayt_metal: tile tune %s %ux%u pipelines=%016llx side=%u rounds=%u evidence=%u gain_us=%.2f\n",
@@ -130,6 +144,11 @@ static void tt_complete(uint64_t ticket, double us, unsigned observed)
     }
     tt_feedback_ns += now_ns() - now;
     os_unfair_lock_unlock(&tt_lock);
+}
+
+static void tt_complete(uint64_t ticket, double us, unsigned observed)
+{
+    tt_complete_reason(ticket, us, observed, TT_STAT_GPU_CALLBACK);
 }
 
 // Submission-side maintenance also covers read-only sessions and cache misses.
@@ -181,8 +200,11 @@ static void tt_gpu_fault(void)
         if (tt_active == TT_LEARN) {
             for (unsigned i = 0; i < tt_live.capacity; i++) {
                 struct tt_class *c = &tt_live.classes[i];
+                if (c->ticket) tt_count(tt_live.research, TT_STAT_FAULT_TICKET);
+                else if (c->remaining) tt_count(tt_live.research, TT_STAT_FAULT_PARTIAL);
                 if (c->preferred != c->key.baseline || c->ticket) tt_clear_evidence(c);
                 c->ticket = 0;
+                tt_release_probe_lease(&tt_live, c);
                 c->remaining = 0;
             }
             tt_live.changed = 1;

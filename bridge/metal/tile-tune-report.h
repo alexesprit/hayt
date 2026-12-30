@@ -11,6 +11,11 @@ struct tt_research_report {
     uint64_t probation_hits, probation_rejections, blocked_admissions, evicted_rounds, reusable_evictions;
     uint64_t baseline_evictions, unsettled_evictions, readmissions, relearned, relearning_rounds;
     uint64_t timing_samples, classification_ns, lookup_ns;
+    uint64_t stats[TT_STAT_COUNT], window_stats[TT_STAT_COUNT];
+    uint64_t hist[TT_HIST_COUNT][TT_HIST_BINS], window_hist[TT_HIST_COUNT][TT_HIST_BINS];
+    struct tt_schedule_window schedule_total, schedule_window;
+    uint64_t lost_reasons[TT_GAP_COUNT], window_lost_reasons[TT_GAP_COUNT];
+    unsigned live_alternates, live_gaps[TT_GAP_COUNT], undermeasured_classes;
     double distinct, evicted_gain_us, evicted_recent_gain_us;
     unsigned residents, reusable, settled, count;
     struct tt_evicted_row rows[];
@@ -74,6 +79,8 @@ static int tt_research_snapshot(uint64_t now)
     p->evicted_gain_us = r->evicted_gain_us;
     p->evicted_recent_gain_us = r->evicted_recent_gain_us;
     p->residents = p->reusable = p->settled = p->count = 0;
+    p->live_alternates = p->undermeasured_classes = 0;
+    memset(p->live_gaps, 0, sizeof(p->live_gaps));
     memset(p->occupancy, 0, sizeof(p->occupancy));
     unsigned filled = 0;
     for (unsigned i = 0; i < tt_live.capacity; i++) {
@@ -83,6 +90,17 @@ static int tt_research_snapshot(uint64_t now)
             p->residents++;
             p->reusable += row.reusable != c->key.baseline;
             p->settled += c->settled != 0;
+            if (c->preferred != c->key.baseline) {
+                p->live_alternates++;
+                if (c->preferred != row.reusable) p->live_gaps[tt_qualification_gap(c, c->preferred)]++;
+            }
+            unsigned prior = r->previous_reusable[i];
+            if (prior && row.reusable == c->key.baseline) {
+                tt_count(r, TT_STAT_LOST_REUSABLE);
+                r->lost_reasons[tt_qualification_gap(c, prior - 1)]++;
+            }
+            r->previous_reusable[i] = row.reusable == c->key.baseline ? 0 : row.reusable + 1;
+            p->undermeasured_classes += row.interval.visits >= 12 && row.evidence < TT_MIN_ROUNDS;
             p->rows[p->count++] = row;
             filled++;
         }
@@ -90,6 +108,22 @@ static int tt_research_snapshot(uint64_t now)
     }
     memcpy(p->rows + p->count, r->evicted, r->evicted_rows * sizeof(*r->evicted));
     p->count += (unsigned)r->evicted_rows;
+    for (unsigned i = 0; i < TT_STAT_COUNT; i++) {
+        p->window_stats[i] = r->stats[i] - p->stats[i];
+        p->stats[i] = r->stats[i];
+    }
+    for (unsigned i = 0; i < TT_HIST_COUNT; i++) for (unsigned j = 0; j < TT_HIST_BINS; j++) {
+        p->window_hist[i][j] = r->histograms[i][j] - p->hist[i][j];
+        p->hist[i][j] = r->histograms[i][j];
+    }
+    p->schedule_window = r->schedule_window;
+    tt_accumulate_schedule(&p->schedule_total, &p->schedule_window);
+    r->schedule_window = (struct tt_schedule_window){0};
+    if (tt_live.scheduler) r->schedule_window.lease_peak = tt_active_probe_leases(tt_live.scheduler, now);
+    for (unsigned i = 0; i < TT_GAP_COUNT; i++) {
+        p->window_lost_reasons[i] = r->lost_reasons[i] - p->lost_reasons[i];
+        p->lost_reasons[i] = r->lost_reasons[i];
+    }
     memset(r->slots, 0, tt_live.capacity * sizeof(*r->slots));
     r->evicted_rows = r->omitted_rows = 0;
     r->omitted = (struct tt_interval){0};
@@ -108,11 +142,110 @@ static int tt_report_exposure_order(const void *left, const void *right)
     return 0;
 }
 
+static int tt_report_undermeasured_order(const void *left, const void *right)
+{
+    const struct tt_evicted_row *a = left, *b = right;
+    uint64_t debt_a = a->evidence < TT_MIN_ROUNDS ? a->interval.visits : 0;
+    uint64_t debt_b = b->evidence < TT_MIN_ROUNDS ? b->interval.visits : 0;
+    if (debt_a != debt_b) return debt_a > debt_b ? -1 : 1;
+    if (a->interval.probes != b->interval.probes) return a->interval.probes < b->interval.probes ? -1 : 1;
+    return 0;
+}
+
+static NSDictionary *tt_report_attribution(const struct tt_schedule_window *window, NSArray *names)
+{
+#define TT_LANE_STRING(symbol, name) @#name,
+    NSArray *metrics = @[TT_LANE_COUNTERS(TT_LANE_STRING)];
+#undef TT_LANE_STRING
+    NSArray *lanes = @[@"fixed", @"discovery", @"value"];
+    NSMutableDictionary *lane_rows = [NSMutableDictionary dictionaryWithCapacity:TT_LANE_COUNT];
+    for (unsigned i = 0; i < TT_LANE_COUNT; i++) {
+        const struct tt_lane_stats *lane = &window->lane[i];
+        NSMutableDictionary *row = [NSMutableDictionary dictionaryWithCapacity:TT_LANE_STAT_COUNT + 5];
+        for (unsigned j = 0; j < TT_LANE_STAT_COUNT; j++) row[metrics[j]] = @(lane->stats[j]);
+        NSMutableDictionary *denials = [NSMutableDictionary dictionaryWithCapacity:TT_DENIAL_COUNT];
+        for (unsigned j = 0; j < TT_DENIAL_COUNT; j++) denials[names[TT_STAT_DENY_SLOT + j]] = @(lane->denied[j]);
+        row[@"reservations"] = @(lane->stats[TT_LANE_STAT_NEW_RESERVED] + lane->stats[TT_LANE_STAT_CONT_RESERVED]);
+        row[@"issues"] = @(lane->stats[TT_LANE_STAT_NEW_ISSUED] + lane->stats[TT_LANE_STAT_CONT_ISSUED]);
+        row[@"denials"] = denials;
+        row[@"applied_gain_us"] = @(lane->applied_gain_us);
+        row[@"selected_choice_gain_us"] = @(lane->selected_choice_gain_us);
+        lane_rows[lanes[i]] = row;
+    }
+    NSMutableDictionary *exposure = [NSMutableDictionary dictionaryWithCapacity:TT_DENIAL_COUNT];
+    for (unsigned i = 0; i < TT_DENIAL_COUNT; i++) {
+        const struct tt_denial_exposure *d = &window->denied[i];
+        NSMutableArray *arms = [NSMutableArray arrayWithCapacity:TT_ARMS];
+        for (unsigned a = 0; a < TT_ARMS; a++) [arms addObject:@(d->arms[a])];
+        exposure[names[TT_STAT_DENY_SLOT + i]] = @{@"candidate_exposures": arms,
+            @"admissions": @(d->admissions), @"continuations": @(d->continuations), @"unresident": @(d->unresident),
+            @"known_baseline_cost": @(d->known_cost), @"baseline_cost_sum_us": @(d->baseline_us)};
+    }
+    NSMutableArray *occupancy = [NSMutableArray arrayWithCapacity:TT_SCHED_ROUND_CAP + 1];
+    for (unsigned i = 0; i <= TT_SCHED_ROUND_CAP; i++) [occupancy addObject:@(window->lease_occupancy[i])];
+    return @{@"lanes": lane_rows, @"denial_exposure": exposure, @"lease_occupancy": occupancy, @"lease_peak": @(window->lease_peak),
+        @"preloaded_applications": @(window->preloaded_applications), @"preloaded_gain_us": @(window->preloaded_gain_us)};
+}
+
+static NSDictionary *tt_report_scheduler(struct tt_research_report *p)
+{
+#define TT_STAT_STRING(symbol, name) @#name,
+    NSArray *names = @[TT_SCHED_COUNTERS(TT_STAT_STRING)];
+#undef TT_STAT_STRING
+    NSArray *hist_names = @[@"probe_ordinal", @"probe_stream_eighth", @"feedback_latency", @"round_duration", @"inter_sample_interval"];
+    NSArray *gap_names = @[@"evidence", @"control", @"absolute_gain", @"relative_effect", @"uncertainty", @"different_arm"];
+    NSMutableDictionary *session = [NSMutableDictionary dictionaryWithCapacity:TT_STAT_COUNT + TT_HIST_COUNT];
+    NSMutableDictionary *window = [NSMutableDictionary dictionaryWithCapacity:TT_STAT_COUNT + TT_HIST_COUNT];
+    for (unsigned i = 0; i < TT_STAT_COUNT; i++) {
+        session[names[i]] = @(p->stats[i]);
+        window[names[i]] = @(p->window_stats[i]);
+    }
+    session[@"excluded_passes"] = @(p->stats[TT_STAT_TOTAL] - MIN(p->stats[TT_STAT_TOTAL], p->stats[TT_STAT_ELIGIBLE]));
+    window[@"excluded_passes"] = @(p->window_stats[TT_STAT_TOTAL] - MIN(p->window_stats[TT_STAT_TOTAL], p->window_stats[TT_STAT_ELIGIBLE]));
+    for (unsigned i = 0; i < TT_HIST_COUNT; i++) {
+        NSMutableArray *total = [NSMutableArray arrayWithCapacity:TT_HIST_BINS];
+        NSMutableArray *recent = [NSMutableArray arrayWithCapacity:TT_HIST_BINS];
+        for (unsigned j = 0; j < TT_HIST_BINS; j++) {
+            [total addObject:@(p->hist[i][j])];
+            [recent addObject:@(p->window_hist[i][j])];
+        }
+        session[hist_names[i]] = total;
+        window[hist_names[i]] = recent;
+    }
+    NSMutableDictionary *live_gaps = [NSMutableDictionary dictionaryWithCapacity:TT_GAP_COUNT];
+    NSMutableDictionary *lost = [NSMutableDictionary dictionaryWithCapacity:TT_GAP_COUNT];
+    NSMutableDictionary *lost_window = [NSMutableDictionary dictionaryWithCapacity:TT_GAP_COUNT];
+    for (unsigned i = 0; i < TT_GAP_COUNT; i++) {
+        live_gaps[gap_names[i]] = @(p->live_gaps[i]);
+        lost[gap_names[i]] = @(p->lost_reasons[i]);
+        lost_window[gap_names[i]] = @(p->window_lost_reasons[i]);
+    }
+    NSMutableArray *undermeasured = [NSMutableArray arrayWithCapacity:16];
+    if (p->undermeasured_classes) {
+        qsort(p->rows, p->residents, sizeof(*p->rows), tt_report_undermeasured_order);
+        for (unsigned i = 0; i < MIN(p->undermeasured_classes, 16); i++) {
+            const struct tt_evicted_row *r = &p->rows[i];
+            [undermeasured addObject:@[tt_key_row(&r->key), @(r->interval.visits), @(r->interval.probes),
+                @(r->evidence), @(r->rounds), @(r->cheap), @(r->discarded)]];
+        }
+    }
+    return @{@"policy": tt_scheduler_enabled ? @"reserved" : @"fixed", @"session": session, @"window": window,
+        @"attribution": @{@"session": tt_report_attribution(&p->schedule_total, names),
+            @"window": tt_report_attribution(&p->schedule_window, names)},
+        @"duration_bin_edges_ms": @[@0.25, @1, @4, @16, @64, @256, @1024], @"live_alternates": @(p->live_alternates),
+        @"reload_qualified": @(p->reusable), @"live_reload_disagreements": live_gaps,
+        @"lost_qualification": lost, @"window_lost_qualification": lost_window,
+        @"undermeasured_classes": @(p->undermeasured_classes), @"undermeasured": undermeasured,
+        @"undermeasured_columns": @[@"key", @"visits", @"reserved_probes", @"evidence", @"rounds", @"cheap", @"discarded"]};
+}
+
 static void tt_research_emit(void)
 {
     @autoreleasepool {
         struct tt_research_report *p = tt_research_report;
-        if (p->residents > TT_RESEARCH_ROWS) qsort(p->rows, p->residents, sizeof(*p->rows), tt_report_exposure_order);
+        NSDictionary *scheduler = tt_report_scheduler(p);
+        if (p->residents > TT_RESEARCH_ROWS || p->undermeasured_classes)
+            qsort(p->rows, p->residents, sizeof(*p->rows), tt_report_exposure_order);
         NSMutableArray *rows = [NSMutableArray arrayWithCapacity:MIN(p->residents, TT_RESEARCH_ROWS) + p->count - p->residents];
         for (unsigned i = 0; i < p->count; i++) {
             const struct tt_evicted_row *r = &p->rows[i];
@@ -132,7 +265,7 @@ static void tt_research_emit(void)
         for (unsigned i = 0; i <= tt_live.set_mask; i++) [sets addObject:@(p->set_evictions[i])];
         NSMutableArray *occupancy = [NSMutableArray arrayWithCapacity:tt_live.ways + 1];
         for (unsigned i = 0; i <= tt_live.ways; i++) [occupancy addObject:@(p->occupancy[i])];
-        NSDictionary *record = @{@"schema": @1, @"mode": tt_active == TT_LEARN ? @"learn" : @"use",
+        NSDictionary *record = @{@"schema": @1, @"mode": tt_active == TT_LEARN ? @"learn" : @"use", @"scheduler": scheduler,
             @"capacity": @(tt_live.capacity), @"ways": @(tt_live.ways), @"admission": @(tt_live.probation != NULL),
             @"value_retention": @(tt_live.value_retention), @"set_occupancy_histogram": occupancy,
             @"begin_ms": @(p->begin_ns / 1e6), @"end_ms": @(p->end_ns / 1e6), @"real_present_requests": @(p->frames),
@@ -188,5 +321,10 @@ static void tt_research_open(void)
     tt_research_start = tt_research_begin = now_ns();
     tt_research_queue = dispatch_queue_create("hayt.metal.tile_research", DISPATCH_QUEUE_SERIAL);
     tt_live.research = r;
+    for (unsigned i = 0; i < tt_live.capacity; i++) {
+        const struct tt_class *c = &tt_live.classes[i];
+        if (c->key.pipelines && c->preferred != c->key.baseline)
+            r->previous_reusable[i] = c->preferred + 1;
+    }
     atexit(tt_research_finish);
 }

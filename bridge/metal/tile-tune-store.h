@@ -67,7 +67,7 @@ static inline int tt_parse_key(id value, struct tt_key *key)
     return tt_key_valid(key);
 }
 
-static inline BOOL tt_write_cache(NSString *path, NSString *compatibility, const struct tt_db *db)
+static inline NSData *tt_cache_bytes(NSString *compatibility, const struct tt_db *db)
 {
     NSMutableArray *rows = [NSMutableArray arrayWithCapacity:db->resident];
     for (unsigned i = 0; i < db->capacity; i++) {
@@ -92,6 +92,12 @@ static inline BOOL tt_write_cache(NSString *path, NSString *compatibility, const
             @"instance_bucket", @"work_bucket", @"indirect_bucket", @"samples", @"baseline", @"candidate_mask"],
         @"stat_columns": @[@"valid", @"rejected", @"sum_us", @"paired_log_ratio", @"paired_m2", @"mean_gain_us"]};
     NSData *bytes = [NSJSONSerialization dataWithJSONObject:data options:0 error:nil];
+    return bytes.length <= TT_MAX_FILE ? bytes : nil;
+}
+
+static inline BOOL tt_write_cache(NSString *path, NSString *compatibility, const struct tt_db *db)
+{
+    NSData *bytes = tt_cache_bytes(compatibility, db);
     return bytes && bytes.length <= TT_MAX_FILE && [bytes writeToFile:path options:NSDataWritingAtomic error:nil];
 }
 

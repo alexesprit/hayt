@@ -8,6 +8,7 @@
 
 enum { TT_ARMS = 4, TT_MIN_CAPACITY = 256, TT_MAX_CAPACITY = 4096, TT_TICKET_BITS = 12,
     TT_MIN_ROUNDS = 8, TT_SCHEMA = 2, TT_GHOST_BUCKETS = 2048, TT_COSTLY_BUCKETS = 512 };
+#define TT_ROUND_DEADLINE_NS UINT64_C(3000000000)
 _Static_assert(TT_MAX_CAPACITY == (1 << TT_TICKET_BITS), "tile ticket must cover every slot");
 enum tt_mode { TT_OFF, TT_LEARN, TT_USE };
 enum tt_event { TT_UNCHANGED, TT_SELECTED, TT_REGRESSION };
@@ -35,15 +36,18 @@ struct tt_class {
     unsigned observed[TT_ARMS];
     uint16_t heat;
     uint8_t relearning;
+    uint8_t probe_lease;
 };
 
 struct tt_ghost { uint64_t hash, step; };
 struct tt_ghost_bucket { struct tt_ghost ways[2]; };
 struct tt_research;
+struct tt_probe_state;
 
 struct tt_db {
     struct tt_class *classes;
     struct tt_ghost_bucket *probation;
+    struct tt_probe_state *scheduler;
     unsigned capacity, ways, set_mask, resident;
     uint64_t step, serial, next_probe_ns, hits, misses, evictions, discoveries, probes, expired;
     uint64_t changes, regressions, refused, save_count, loaded, ineligible;
@@ -52,7 +56,7 @@ struct tt_db {
     int value_retention, changed, suspended;
 };
 
-struct tt_choice { unsigned side, preferred; uint64_t ticket; };
+struct tt_choice { unsigned side : 4, preferred : 4, cap_denied : 1; uint64_t ticket; };
 
 static inline uint64_t tt_mix(uint64_t a, uint64_t b)
 {
@@ -93,6 +97,7 @@ static inline void tt_destroy(struct tt_db *db)
 {
     free(db->probation);
     free(db->classes);
+    free(db->scheduler);
     *db = (struct tt_db){0};
 }
 
@@ -138,6 +143,7 @@ static inline unsigned tt_heat(const struct tt_class *c, uint64_t step)
     return age < 16 ? c->heat >> age : 0;
 }
 
+#include "tile-tune-scheduler.h"
 #include "tile-tune-telemetry.h"
 
 static inline struct tt_class *tt_find(struct tt_db *db, const struct tt_key *key, unsigned set)
@@ -173,7 +179,7 @@ static inline struct tt_class *tt_victim(struct tt_db *db, unsigned set, uint64_
     for (unsigned i = set * db->ways; i < (set + 1) * db->ways; i++) {
         struct tt_class *c = &db->classes[i];
         if (!c->key.pipelines) return c;
-        if (c->ticket && (!db->value_retention || now - c->started_ns <= UINT64_C(3000000000))) continue;
+        if (c->ticket && (!db->value_retention || now - c->started_ns <= TT_ROUND_DEADLINE_NS)) continue;
         if (db->value_retention) {
             double score = tt_retention_score(c, db->step);
             if (victim && (score > lowest || (score == lowest && c->last_use >= victim->last_use))) continue;
@@ -224,26 +230,49 @@ static inline struct tt_class *tt_admit(struct tt_db *db, const struct tt_key *k
     }
     int relearning = tt_research_readmit(db, hash);
     if (victim->key.pipelines) {
+        tt_release_probe_lease(db, victim);
         if (db->research) tt_research_replace(db, victim, (unsigned)(victim - db->classes));
         if (victim->ticket) {
             db->expired++;
-            if (db->research) db->research->expired++;
+            if (db->research) {
+                db->research->expired++;
+                tt_record_round_expiration(db, victim, TT_STAT_EXPIRE_EVICTED_TICKET);
+                tt_duration_record(db->research, TT_HIST_ROUND_NS, now - victim->started_ns);
+            }
+        } else if (victim->remaining) {
+            tt_record_round_expiration(db, victim, TT_STAT_EVICTED_PARTIAL);
+            tt_duration_record(db->research, TT_HIST_ROUND_NS, now - victim->started_ns);
         }
         db->evictions++;
     } else db->resident++;
     *victim = (struct tt_class){.key = *key, .preferred = key->baseline, .next_visit = 12,
         .control = TT_ARMS, .relearning = relearning};
+    if (db->scheduler) db->scheduler->visits[victim - db->classes] = 0;
     db->discoveries++;
     return victim;
 }
 
-static inline void tt_research_choice(struct tt_interval *interval, const struct tt_class *c, int probe)
+static inline void tt_research_choice(struct tt_research *r, struct tt_interval *interval, const struct tt_class *c,
+    enum tt_probe_lane lane, int probe)
 {
     if (!interval) return;
     if (probe) interval->probes++;
     else if (c->preferred != c->key.baseline) {
+        double gain = c->arm[c->preferred].gain_us;
         interval->applied++;
-        interval->applied_gain_us += c->arm[c->preferred].gain_us;
+        interval->applied_gain_us += gain;
+        r->schedule_window.lane[lane].stats[TT_LANE_STAT_APPLIED]++;
+        r->schedule_window.lane[lane].applied_gain_us += gain;
+        unsigned choice_source = r->probe_trace[interval - r->slots].choice_lane_plus_one;
+        if (choice_source) {
+            struct tt_lane_stats *source = &r->schedule_window.lane[choice_source - 1];
+            source->stats[TT_LANE_STAT_CHOICE_APPLIED]++;
+            source->selected_choice_gain_us += gain;
+        } else {
+            r->schedule_window.preloaded_applications++;
+            r->schedule_window.preloaded_gain_us += gain;
+        }
+        tt_count(r, TT_STAT_OPTIMIZED);
     }
 }
 
@@ -256,20 +285,27 @@ static inline uint32_t tt_random(struct tt_db *db)
     return db->random = x;
 }
 
-static inline void tt_retry(struct tt_class *c, unsigned delay)
+static inline void tt_retry(struct tt_db *db, struct tt_class *c, unsigned delay)
 {
+    tt_release_probe_lease(db, c);
     c->remaining = 0;
     c->next_visit = c->visits + delay;
 }
 
-static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, const struct tt_key *key,
-                                         int can_probe, uint64_t now)
+static inline struct tt_choice tt_choose_at(struct tt_db *db, enum tt_mode mode, const struct tt_key *key,
+    enum tt_probe_block block, uint64_t now, const struct tt_probe_schedule *schedule, uint64_t word)
 {
     struct tt_choice choice = {.side = key->baseline, .preferred = key->baseline};
-    if (mode == TT_OFF || db->suspended || !db->classes || !tt_key_valid(key)) return choice;
+    if (mode == TT_OFF || !db->classes) return choice;
+    if (db->suspended || !tt_key_valid(key)) {
+        tt_count(db->research, db->suspended ? TT_STAT_SUSPENDED : TT_STAT_INVALID_KEY);
+        return choice;
+    }
     uint64_t hash = tt_hash(key, sizeof(*key));
     struct tt_research *research = db->research;
+    enum tt_probe_lane lane = schedule ? schedule->lane : TT_LANE_FIXED;
     if (research) tt_research_key(research, hash);
+    if (research && mode == TT_LEARN) research->schedule_window.lane[lane].stats[TT_LANE_STAT_OPPORTUNITIES]++;
     if (mode == TT_LEARN) db->step++;
     unsigned set = tt_set(db, hash);
     struct tt_class *c = tt_find(db, key, set);
@@ -279,32 +315,64 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
         if (mode == TT_LEARN) c = tt_admit(db, key, hash, set, now);
     }
     if (!c) {
-        if (research) research->denied++;
+        if (research) {
+            research->denied++;
+            if (mode == TT_LEARN) tt_record_denial(research, lane, TT_STAT_DENY_NO_RESIDENT, key, NULL);
+        }
         return choice;
     }
     struct tt_interval *interval = research ? &research->slots[c - db->classes] : NULL;
     if (interval) interval->visits++;
     choice.side = choice.preferred = c->preferred;
-    if (mode != TT_LEARN) { tt_research_choice(interval, c, 0); return choice; }
+    if (mode != TT_LEARN) { tt_research_choice(research, interval, c, lane, 0); return choice; }
     if (db->value_retention || research) {
         unsigned heat = tt_heat(c, db->step);
         c->heat = heat < UINT16_MAX ? heat + 1 : heat;
     }
     c->last_use = db->step;
     c->visits++;
-    if ((c->ticket || c->remaining) && now - c->started_ns > UINT64_C(3000000000)) {
+    if ((c->ticket || c->remaining) && now - c->started_ns > TT_ROUND_DEADLINE_NS) {
         if (c->ticket) c->arm[c->pending_arm].rejected++;
         db->expired++;
-        if (research) research->expired++;
+        if (research) {
+            research->expired++;
+            tt_record_round_expiration(db, c, c->ticket ? TT_STAT_EXPIRE_PENDING : TT_STAT_EXPIRE_PARTIAL);
+            tt_duration_record(research, TT_HIST_ROUND_NS, now - c->started_ns);
+        }
         c->ticket = 0;
-        tt_retry(c, 0);
+        tt_retry(db, c, 0);
         db->changed = 1;
     }
-    if (!can_probe || c->ticket || c->visits < c->next_visit || now < db->next_probe_ns
-        || db->serial == (UINT64_MAX >> TT_TICKET_BITS)) {
-        tt_research_choice(interval, c, 0);
+    enum tt_stat denied = TT_STAT_COUNT;
+    if (c->ticket) denied = TT_STAT_DENY_TICKET;
+    else if (c->visits < c->next_visit) denied = TT_STAT_DENY_BACKOFF;
+    else if (block == TT_PROBE_SLOT_USED) denied = TT_STAT_DENY_SLOT;
+    else if (block == TT_PROBE_COUNTER_FULL) denied = TT_STAT_DENY_COUNTER_FULL;
+    else if (now < db->next_probe_ns) denied = TT_STAT_DENY_COOLDOWN;
+    else if (db->serial == (UINT64_MAX >> TT_TICKET_BITS)) denied = TT_STAT_DENY_SERIAL;
+    else {
+        if (research) research->schedule_window.lane[lane].stats[TT_LANE_STAT_READY]++;
+        if (schedule && db->scheduler) {
+            if (!tt_scheduled_probe(schedule, word, c, db->scheduler->visits[c - db->classes], now)) denied = TT_STAT_DENY_SCHEDULER;
+            else if (!c->remaining) {
+                unsigned active = research ? tt_active_probe_leases(db->scheduler, now) : 0;
+                int claimed = tt_claim_probe_lease(db, c, now);
+                if (research) {
+                    struct tt_schedule_window *w = &research->schedule_window;
+                    w->lease_occupancy[active]++;
+                    if (active + claimed > w->lease_peak) w->lease_peak = active + claimed;
+                }
+                if (!claimed) denied = TT_STAT_DENY_ROUND_SLOTS;
+            }
+        }
+    }
+    if (denied != TT_STAT_COUNT) {
+        choice.cap_denied = research && denied == TT_STAT_DENY_ROUND_SLOTS;
+        tt_record_denial(research, lane, denied, key, c);
+        tt_research_choice(research, interval, c, lane, 0);
         return choice;
     }
+    int continuation = c->remaining != 0;
     if (!c->remaining) {
         c->remaining = c->key.arms;
         c->started_ns = now;
@@ -316,13 +384,32 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
         if (!rank--) break;
     }
     c->pending_arm = arm;
+    if (schedule && db->scheduler) db->scheduler->visits[c - db->classes] = (uint32_t)c->visits;
     c->ticket = (++db->serial << TT_TICKET_BITS) | (uint64_t)(c - db->classes);
     db->next_probe_ns = now + UINT64_C(2000000);
     db->probes++;
     choice.side = arm;
     choice.ticket = c->ticket;
-    tt_research_choice(interval, c, 1);
+    if (research) {
+        unsigned slot = (unsigned)(c - db->classes);
+        struct tt_probe_trace *trace = &research->probe_trace[slot];
+        if (!continuation) {
+            trace->origin_lane = lane;
+            trace->issued = 0;
+        }
+        trace->reservation_lane = lane;
+        research->issue_ns[slot] = now;
+        research->schedule_window.lane[lane].stats[continuation ? TT_LANE_STAT_CONT_RESERVED : TT_LANE_STAT_NEW_RESERVED]++;
+        tt_count(research, TT_STAT_RESERVED);
+    }
+    tt_research_choice(research, interval, c, lane, 1);
     return choice;
+}
+
+static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, const struct tt_key *key,
+                                         int can_probe, uint64_t now)
+{
+    return tt_choose_at(db, mode, key, can_probe ? TT_PROBE_AVAILABLE : TT_PROBE_SLOT_USED, now, NULL, 0);
 }
 
 static inline int tt_baseline_confident(const struct tt_class *c)
@@ -354,35 +441,70 @@ static inline struct tt_class *tt_ticket_class(struct tt_db *db, uint64_t ticket
     return c->ticket == ticket ? c : NULL;
 }
 
+static inline void tt_measurement_issued(struct tt_db *db, uint64_t ticket, uint64_t now,
+    unsigned position, uint64_t word, uint64_t words)
+{
+    struct tt_research *r = db->research;
+    if (!r) return;
+    struct tt_class *c = tt_ticket_class(db, ticket);
+    if (!c) return;
+    struct tt_probe_trace *trace = &r->probe_trace[c - db->classes];
+    struct tt_lane_stats *lane = &r->schedule_window.lane[trace->reservation_lane];
+    lane->stats[trace->issued ? TT_LANE_STAT_CONT_ISSUED : TT_LANE_STAT_NEW_ISSUED]++;
+    if (trace->issued && now >= trace->last_issue_ns)
+        tt_duration_record(r, TT_HIST_INTERVAL_NS, now - trace->last_issue_ns);
+    trace->issued = 1;
+    trace->last_issue_ns = now;
+    tt_measurement_position(r, position, word, words);
+}
+
 static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint64_t now, double us, unsigned observed)
 {
     struct tt_class *c = tt_ticket_class(db, ticket);
-    if (!c) return TT_UNCHANGED;
+    if (!c) {
+        if (ticket) tt_count(db->research, TT_STAT_STALE_COMPLETION);
+        return TT_UNCHANGED;
+    }
+    if (db->research) {
+        tt_count(db->research, TT_STAT_FEEDBACK);
+        uint64_t issued = db->research->issue_ns[c - db->classes];
+        if (issued && now >= issued) tt_duration_record(db->research, TT_HIST_FEEDBACK_NS, now - issued);
+    }
     c->ticket = 0;
     unsigned arm = c->pending_arm;
     struct tt_arm_stats *s = &c->arm[arm];
     db->changed = 1;
     if (!isfinite(us) || us < 1 || us > 50000 || observed == TT_DRIVER || observed >= TT_ARMS
-        || (arm != TT_DRIVER && arm != observed) || now - c->started_ns > UINT64_C(3000000000)) {
+        || (arm != TT_DRIVER && arm != observed) || now - c->started_ns > TT_ROUND_DEADLINE_NS) {
         s->rejected++;
-        if (db->research) db->research->invalid++;
+        if (db->research) {
+            db->research->invalid++;
+            if (now - c->started_ns > TT_ROUND_DEADLINE_NS) tt_record_round_expiration(db, c, TT_STAT_EXPIRE_FEEDBACK);
+            else if (observed == TT_DRIVER || observed >= TT_ARMS || (arm != TT_DRIVER && arm != observed))
+                tt_count(db->research, TT_STAT_INVALID_TILE);
+            else tt_count(db->research, TT_STAT_INVALID_TIMING);
+            tt_duration_record(db->research, TT_HIST_ROUND_NS, now - c->started_ns);
+        }
         db->refused++;
-        tt_retry(c, 16);
+        tt_retry(db, c, 16);
         return TT_UNCHANGED;
     }
     s->valid++;
+    tt_count(db->research, TT_STAT_VALID);
     s->sum_us += us;
     c->round_us[arm] = us;
     c->observed[arm] = observed;
     c->remaining &= ~(1u << arm);
     if (c->remaining) return TT_UNCHANGED;
+    tt_count(db->research, TT_STAT_COMPLETE_ROUND);
+    tt_duration_record(db->research, TT_HIST_ROUND_NS, now - c->started_ns);
 
     double baseline_us = c->round_us[c->key.baseline];
     if (baseline_us < 8) {
         // A few microseconds of synchronization can dominate these passes.
         c->cheap_rounds++;
         if (db->research) db->research->cheap++;
-        tt_retry(c, 512);
+        tt_retry(db, c, 512);
         return TT_UNCHANGED;
     }
     // If the driver reports the same dimensions as an explicit arm, that arm
@@ -398,9 +520,10 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
         double control_us = c->round_us[control];
         if (control_us > 1.25 * baseline_us || baseline_us > 1.25 * control_us) {
             c->discarded_rounds++;
+            tt_count(db->research, TT_STAT_REJECT_CONTROL);
             if (db->research) db->research->discarded++;
             db->refused++;
-            tt_retry(c, 8);
+            tt_retry(db, c, 8);
             return TT_UNCHANGED;
         }
         baseline_us = sqrt(baseline_us * control_us);
@@ -411,18 +534,20 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
         if (ratio < 0.125 || ratio > 8) {
             db->refused++;
             c->discarded_rounds++;
+            tt_count(db->research, TT_STAT_REJECT_RATIO);
             if (db->research) db->research->discarded++;
-            tt_retry(c, 32);
+            tt_retry(db, c, 32);
             return TT_UNCHANGED;
         }
     }
     if (c->baseline_observed && (c->baseline_observed != baseline_observed || c->control != control)) {
         int changed = c->preferred != c->key.baseline;
         tt_clear_evidence(c);
+        tt_count(db->research, TT_STAT_RESET_CONTROL);
         if (db->research) db->research->reset_rounds++;
         c->baseline_observed = baseline_observed;
         c->control = control;
-        tt_retry(c, 4);
+        tt_retry(db, c, 4);
         if (changed) { c->regressions++; db->regressions++; return TT_REGRESSION; }
         return TT_UNCHANGED;
     }
@@ -434,8 +559,9 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
         c->regressions++;
         db->regressions++;
         tt_clear_evidence(c);
+        tt_count(db->research, TT_STAT_RESET_REGRESSION);
         if (db->research) db->research->reset_rounds++;
-        tt_retry(c, 16);
+        tt_retry(db, c, 16);
         return TT_REGRESSION;
     }
 
@@ -448,6 +574,8 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     c->rounds++;
     if (db->research) {
         db->research->accepted++;
+        unsigned lane = db->research->probe_trace[c - db->classes].origin_lane;
+        db->research->schedule_window.lane[lane].stats[TT_LANE_STAT_ACCEPTED]++;
         db->research->relearning_rounds += c->relearning != 0;
     }
     for (unsigned i = 0; i < TT_ARMS; i++) {
@@ -469,8 +597,12 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     }
     if (!c->settled || old != c->preferred) c->audit = 0;
     else if (c->audit < 3) c->audit++;
-    tt_retry(c, c->settled ? 32u << c->audit : c->evidence < 12 ? 4 : 24);
+    tt_retry(db, c, c->settled ? 32u << c->audit : c->evidence < 12 ? 4 : 24);
     if (old == c->preferred) return TT_UNCHANGED;
+    if (db->research) {
+        struct tt_probe_trace *trace = &db->research->probe_trace[c - db->classes];
+        trace->choice_lane_plus_one = trace->origin_lane + 1;
+    }
     db->changes++;
     return TT_SELECTED;
 }
