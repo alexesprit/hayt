@@ -37,7 +37,7 @@ int main(void) {
             const int mfx_split = split; // what the presenter gives MetalFX
 OBJC
         echo "Spy *$name = [Spy new];"
-        sed -n "/$name\\.motionTexture = fg_motion_snap;/,/$name\\.outputTexture = out_c;/{ /motionTexture =/d; /outputTexture =/d; p; }" "$file"
+        sed -n "/$name\\.motionTexture = inputs.motion;/,/$name\\.outputTexture = out_c;/{ /motionTexture =/d; /outputTexture =/d; p; }" "$file"
         echo 'int valid = binds == split && flags == split && composited == split && !clears;'
         sed -n "/$name\\.motionTexture = nil;/,/$name\\.outputTexture = nil;/{ /motionTexture =/d; p; }" "$file"
         cat <<'OBJC'

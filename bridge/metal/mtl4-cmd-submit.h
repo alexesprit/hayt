@@ -353,7 +353,11 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         pthread_mutex_lock(&submit_lock);
         if (fg_composite_target) {
             unsigned later = fg_tail_target_write_op(fg_composite_target, w, 0, a->words);
-            if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
+            if (later) {
+                fg_ui_note_late(fg_composite_target, later);
+                fg_composite_target = nil;
+                fg_scene_taken = fg_scene_shown = NO;
+            }
         }
         fg_ui_note_stream(w, a->words);
         mtl4_check_queue_health_locked();
@@ -1651,7 +1655,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     adj = 0; adj_bar = 0;
                 }
                 // Optional FG single-plane UI split / projection composite snapshot (before pass writes composite).
-                if (fg_ui_split_enabled && mfx_fg_enabled
+                BOOL take_scene = fg_scene_pass(o, w, at + len, a->words);
+                if (!fg_scene_shown && fg_ui_split_enabled && fg_inputs_requested()
                     && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                         || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))) {
                     u64 cph = fg_composite_pipeline(o, w, at + len, a->words);
@@ -1684,7 +1689,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 M4_END_R4();
                 // The scene and its HUD's cover, before the one goes over the other (fg-scene.h).
-                if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o, w, at + len, a->words)) {
+                if (take_scene) {
                     id<MTLTexture> scene = OBJ(o[0]), layer = fg_scene_layer;
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     id<MTLTexture> cur_c = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -2029,16 +2034,13 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         const u64 *o2 = w + tmp_pos + 1;
                         if (!mtl4_passes_compatible(o, o2)) break;
                         // Never absorb a pass that needs FG pre-pass snapshots.
-                        if (fg_ui_split_enabled && mfx_fg_enabled
+                        if (fg_ui_split_enabled && fg_inputs_requested()
                             && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                                 || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))) {
                             u64 cph2 = fg_composite_pipeline(o2, w, tmp_pos + nl, a->words);
                             if (cph2 && objc_getAssociatedObject(OBJ(cph2), &fg_composite_tag) && o2[0]) break;
                         }
-                        if ((fg_project_enabled || mfx_redstone_enabled) && fg_scene_pass(o2, w, tmp_pos + nl, a->words)) {
-                            fg_scene_layer = nil;
-                            break;
-                        }
+                        if (fg_scene_on() && fg_scene_before_blend(o2, w, tmp_pos + nl, a->words)) break;
                         {
                             struct fg_pass_targets *ow2 = NULL;
                             if (fg_pass_will_overwrite(o2, &ow2) && ow2) break;
@@ -3227,7 +3229,6 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 if (len != 16) { ok = 0; break; }
                 if (fg_pass_capture_enabled()) {
                     fg_temporal_seen = 1;
-                    fg_snap_from_pass = 0;
                     atomic_store_explicit(&fg_pass_ready, 0, memory_order_release);
                 }
                 id<MTLTexture> color_tex = o[0] ? OBJ(o[0]) : nil;
@@ -3882,9 +3883,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             id<MTLTexture> snap_d = nil;
                             id<MTLTexture> snap_m = nil;
+                            int turn = !rs_turn;
                             if (use_rs_snap) {
-                                int turn = rs_turn = !rs_turn;
-                                rs_depth_no[turn] = ++rs_depth_count;
                                 snap_d = mfx_ensure_private_tex(
                                     &rs_depth[turn], &rs_depth_w[turn], &rs_depth_h[turn], &rs_depth_fmt[turn], &rs_depth_usage[turn],
                                     sw, sh, MTLPixelFormatR32Float,
@@ -3969,6 +3969,17 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                                         }
                                     }
                                 }
+                                if (!ok) break;
+                                if (use_rs_snap) {
+                                    rs_turn = turn;
+                                    rs_depth_no[turn] = ++rs_depth_count;
+                                }
+                                fg_snap_from_pass = 0;
+                                fg_snap_redstone = use_rs_snap;
+                                fg_snap_jitter_known = isfinite(jx) && isfinite(jy);
+                                fg_snap_jitter_x = jx;
+                                fg_snap_jitter_y = jy;
+                                fg_snap_dejittered = did_mfx;
                                 fg_snap_w = sw; fg_snap_h = sh;
                                 fg_snap_mv_sx = smv_sx; fg_snap_mv_sy = smv_sy;
                                 fg_snap_near = cam_near; fg_snap_far = cam_far;
@@ -4190,6 +4201,7 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
         free(rect_offs);
 
         if (!ok) {
+            fg_input_discard();
             if (cb_open) [cb4 endCommandBuffer];
             if (mid_committed) {
                 u64 err_serial = ++last_serial;

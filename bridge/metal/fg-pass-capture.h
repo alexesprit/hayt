@@ -25,7 +25,6 @@ static struct fg_pass_targets fg_pass_slots[FG_PASS_SIZES];
 static _Atomic int fg_pass_ready = 0;
 static int fg_temporal_seen = 0;
 static int fg_snap_from_pass = 0;
-static int fg_history_from_pass = 0;
 static _Atomic u64 fg_pass_logged = 0;
 
 // Independent of lazy `mfx_fg_init()` so `make_graphics` / `make_depth` tag
@@ -359,6 +358,7 @@ static void fg_pass_populate_snap_meta(const struct fg_pass_targets *t, int rev)
     fg_snap_depth_rev = rev;
     fg_snap_reset = 0;
     fg_snap_from_pass = 1;
+    fg_snap_jitter_known = fg_snap_dejittered = fg_snap_redstone = NO;
 }
 
 static int fg_pass_capture_m3(id<MTLTexture> color)
