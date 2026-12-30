@@ -23,6 +23,7 @@
 
 #include "barrier-chains.h"
 #include "tile-apple10.h"
+#include "mtl4-pass-metadata.h"
 
 static void mtl4_dispatch_clamp_batch(
     id<MTL4ComputeCommandEncoder> ce4, id<MTL4ArgumentTable> at_c,
@@ -433,6 +434,8 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
 #endif
         const int tile_profile = tile_survey();
         const enum tile_apple10_mode tile_study = tile_profile ? TILE_APPLE10_OFF : tile_apple10_mode(gpu_family);
+        const int tile_scan = m4_tile_scan_on(gpu_family);
+        const int scan_table_tiles = tile_scan && (tile_profile || tile_kinds_on());
 
         static int serial_compute = -1;
         if (serial_compute < 0) {
@@ -2353,22 +2356,16 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     }
                 }
                 M4_END_CE4();
-                BOOL will_split = mtl4_pass_has_inpass_split(w, at + len, a->words) ? YES : NO;
                 // Find Pass 1's end (and indirect count) for pass-merge and DontCare lookahead.
-                u64 pass1_after_end = a->words;
-                u64 scan_ind = indirect_seen;
-                struct tile_apple10_work tile_work = {0};
+                const int tile_candidate = tile_study && tile_apple10_shape(o);
+                const struct m4_pass_metadata facts = m4_collect_pass_metadata(w, at + len, a->words, indirect_seen,
+                    tile_scan, scan_table_tiles, tile_candidate);
+                const int use_tile_scan = tile_scan && !facts.malformed;
+                BOOL will_split = (!use_tile_scan || facts.barrier) && mtl4_pass_has_inpass_split(w, at + len, a->words);
+                u64 pass1_after_end = facts.after;
+                u64 scan_ind = facts.next_indirect;
+                const struct tile_apple10_work tile_work = facts.tile_work;
                 const int tile_inspect = tile_study == TILE_APPLE10_INSPECT;
-                const int tile_candidate = tile_study && (!will_split || tile_inspect) && tile_apple10_shape(o);
-                for (u64 pi = at + len; pi < a->words;) {
-                    u64 ph = w[pi], pk = ph & 0xffffull, pl = (ph >> 16) & 0xffffull;
-                    if (!pl || pl > a->words - pi) { tile_work.unsupported = 1; break; }
-                    if (pk == K_END_PASS) { pass1_after_end = pi + pl; break; }
-                    if (pk == K_PASS) { pass1_after_end = pi; break; }
-                    if (pk == K_INDIRECT && pl == 17) scan_ind++;
-                    if (tile_candidate) tile_apple10_count(&tile_work, pk, pl, w + pi);
-                    pi += pl;
-                }
                 u64 chain_extra = 0, last_after_end = pass1_after_end;
                 const u64 *last_pass_o = o;
                 if (pass_merge && !gt_split && !will_split && pass1_pull_slot < 0 && pass1_after_end < a->words) {
@@ -2431,11 +2428,19 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                     ? mtl4_lookahead_pass_store(last_pass_o, w, last_after_end, a->words)
                     : 0;
                 MTL4RenderPassDescriptor *rpd4 = mtl4_make_render_pass_desc(o, NO, will_split, last_pass_o, dc_mask, profile_cpu);
-                uint32_t survey = tile_profile ? tile_kind(o, w, at + len, a->words) : 0;
-                uint32_t side = survey ? survey & 3 : tile_kinds_side(o, w, at + len, a->words);
-                const int has_queries = occ_pass_has_queries(w, at + len, a->words);
+                uint32_t survey = 0, side = 0;
+                if (tile_profile) {
+                    survey = use_tile_scan ? tile_kind_from_draws(o, facts.table_draws, 1)
+                        : tile_kind(o, w, at + len, a->words, 1);
+                    side = survey & 3;
+                } else if (use_tile_scan) {
+                    if (scan_table_tiles) side = m4_cached_tile_side(o, facts.table_draws);
+                } else {
+                    side = tile_kinds_side(o, w, at + len, a->words);
+                }
+                const int has_queries = use_tile_scan ? facts.queries : occ_pass_has_queries(w, at + len, a->words);
                 const int tile_work_ok = tile_candidate && !will_split && !chain_extra && !has_queries
-                    && !tile_work.unsupported && tile_work.instances >= 4096;
+                    && facts.ended && !tile_work.unsupported && tile_work.instances >= 4096;
                 if ((tile_work_ok || (tile_candidate && tile_inspect))
                     && tile_apple10_attachments(rpd4, o, tile_work, tile_inspect, tile_work_ok) && tile_work_ok) {
                     if (tile_study == TILE_APPLE10_AB && gt_level == 1 && gt4_heap && gt_n < GT_MAX) {

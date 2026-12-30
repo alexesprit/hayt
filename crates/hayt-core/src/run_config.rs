@@ -1272,6 +1272,7 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TILE_KINDS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_SURVEY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_APPLE10", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_SCAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_OCCLUSION", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SUPEROPT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
     SettingSpec { key: "HAYT_LDS_WAITS", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
@@ -3863,6 +3864,7 @@ mod tests {
                             "HAYT_FIRST_LEVEL",
                             "HAYT_METAL_TILE_SURVEY",
                             "HAYT_METAL_TILE_APPLE10",
+                            "HAYT_METAL_TILE_SCAN",
                         ] {
                             assert_eq!(resolved.get(key), "0", "expected {key}=0 by default");
                         }
