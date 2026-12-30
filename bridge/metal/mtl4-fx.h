@@ -983,6 +983,7 @@ static BOOL present_mtl4_body_impl(
     if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
 
     int fg_seeded_this_frame = 0;
+    int rs_history_advanced = 0;
     int fg_paced_real = 0;
     double fg_pace_dt = 0.0;
     id<MTLTexture> fg_seed_dst = nil;
@@ -1054,7 +1055,7 @@ static BOOL present_mtl4_body_impl(
                     && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                     && fg_prev_fmt == (u64)src.pixelFormat;
                 int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
-                int rs_reset = fg_need_reset || fg_snap_reset || rs_layer_flip || rs_need_history_reset;
+                int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
                 if (!rs_prev_ok || !made_target) {
                     id<MTLTexture> seed = mfx_ensure_private_tex(
                         &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
@@ -1078,7 +1079,7 @@ static BOOL present_mtl4_body_impl(
                     fg_prev_time_ns = now_fg;
                     if (elapsed_s > 0.25) {
                         fg_need_reset = 1;
-                        rs_reset = 1;
+                        rs_pair_reset = 1;
                         fg_ema_dt = 1.0 / 30.0;
                     } else {
                         double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
@@ -1096,6 +1097,9 @@ static BOOL present_mtl4_body_impl(
                         rs_prev_layered = (int)rs_layered;
                         made_target = nil;
                     } else {
+                    // The network needs a reset after repeating frames while the HUD learns.
+                    // The HUD can still learn from a valid pair of real frames.
+                    int rs_reset = rs_pair_reset || rs_need_history_reset;
                     NSMutableArray *rs_retain = [NSMutableArray new];
                     id<MTLTexture> rs_cur = mfx_ensure_private_tex(
                         &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -1152,22 +1156,15 @@ static BOOL present_mtl4_body_impl(
                         }
                         int rs_learnt_ready = 0;
                         if (!rs_layered) {
-                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, src, rs_prev, rs_motion, rs_reset);
+                            rs_learnt_ready = rs_hud_encode_learn(&rs_hud, rcb, rs_hud.fence, src, rs_prev, rs_motion, rs_pair_reset);
                         }
                         id<MTLTexture> r_depth = rs_depth[rs_turn];
                         id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
                             ? rs_depth[!rs_turn] : nil;
                         int made = 0;
-                        int rs_show_real = (!rs_layered && !rs_learnt_ready);
-                        if (rs_show_real) {
-                            // Learnt HUD is not ready yet: show the real picture, never a moved HUD.
-                            id<MTLBlitCommandEncoder> rbe = [rcb blitCommandEncoder];
-                            [rbe waitForFence:rs_hud.fence];
-                            [rbe copyFromTexture:src toTexture:rs_dst];
-                            [rbe updateFence:rs_hud.fence];
-                            [rbe endEncoding];
+                        if (!rs_layered && !rs_learnt_ready) {
+                            // Advance the real-frame history while HUD learning is still in progress.
                             rs_need_history_reset = 1;
-                            made = 1;
                         } else {
                             id<MTLBuffer> wbuf = (rs_wires_valid && rs_wires && rs_wires_w == (u64)out_w && rs_wires_h == (u64)out_h) ? rs_wires : nil;
                             rs_wires_valid = 0;
@@ -1198,6 +1195,7 @@ static BOOL present_mtl4_body_impl(
                             }
                         }
                         if (made >= 0) {
+                            rs_history_advanced = 1;
                             rs_depth_used = rs_depth_no[rs_turn];
                             u64 rs_done = ++mtl4_xval;
                             [rcb encodeSignalEvent:mtl4_xev value:rs_done];
@@ -1220,7 +1218,7 @@ static BOOL present_mtl4_body_impl(
                                 disp_reset_fg = rs_reset;
                                 disp_risky = NO;
                                 disp_projected = NO;
-                                disp_settled = rs_layered || rs_learnt_ready || rs_show_real;
+                                disp_settled = YES;
                                 double half_dt = fg_ema_dt * 0.35;
                                 if (half_dt < 0.004) half_dt = 0.004;
                                 if (half_dt > 0.014) half_dt = 0.014;
@@ -1234,7 +1232,7 @@ static BOOL present_mtl4_body_impl(
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (%lux%lu -> %lux%lu, %s, hud=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
-                                            rs_layered ? "layer" : (rs_learnt_ready ? "learnt" : "learning"),
+                                            rs_layered ? "layer" : "learnt",
                                             a->pq ? ", HDR10" : ", SDR");
                                 });
                             } else {
@@ -1732,8 +1730,9 @@ static BOOL present_mtl4_body_impl(
             made_target = nil;
         }
     }
-    // Not after HAYT_METALFX_FG_HITCH_SKIP's shorter hold: that frame was made and the history is the picture shown.
-    if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold) {
+    // Redstone can advance its history without presenting an interpolated frame.
+    // The shorter hitch hold also keeps the frame that was made.
+    if (fg_project_enabled && !rs_history_advanced && !fg_seeded_this_frame && !fg_paced_real && !disp_bail_hold) {
         fg_drop_projection();
         atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
         fg_need_reset = 1;

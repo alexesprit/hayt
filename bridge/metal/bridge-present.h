@@ -825,6 +825,7 @@ static NTSTATUS present(void *p)
         fg_composite_target = nil;
         if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
         int fg_seeded_this_frame = 0;
+        int rs_history_advanced = 0;
         BOOL replayGuard = NO;
         int fg_paced_real = 0, fg_bailed = 0;
         double fg_pace_dt = 0.0;
@@ -874,7 +875,7 @@ static NTSTATUS present(void *p)
                         && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
                         && fg_prev_fmt == (u64)src.pixelFormat;
                     int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
-                    int rs_reset = fg_need_reset || fg_snap_reset || rs_layer_flip || rs_need_history_reset;
+                    int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
                     if (!rs_prev_ok || !drawable_interp) {
                         id<MTLTexture> seed = mfx_ensure_private_tex(
                             &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
@@ -898,7 +899,7 @@ static NTSTATUS present(void *p)
                         fg_prev_time_ns = now_fg;
                         if (elapsed_s > 0.25) {
                             fg_need_reset = 1;
-                            rs_reset = 1;
+                            rs_pair_reset = 1;
                             fg_ema_dt = 1.0 / 30.0;
                         } else {
                             double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
@@ -916,6 +917,9 @@ static NTSTATUS present(void *p)
                             rs_prev_layered = (int)rs_layered;
                             drawable_interp = nil;
                         } else {
+                        // The network needs a reset after repeating frames while the HUD learns.
+                        // The HUD can still learn from a valid pair of real frames.
+                        int rs_reset = rs_pair_reset || rs_need_history_reset;
                         NSMutableArray *rs_retain = [NSMutableArray new];
                         id<MTLTexture> rs_cur = mfx_ensure_private_tex(
                             &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -956,21 +960,15 @@ static NTSTATUS present(void *p)
                             }
                             int rs_learnt_ready = 0;
                             if (!rs_layered) {
-                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion, rs_reset);
+                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion, rs_pair_reset);
                             }
                             id<MTLTexture> r_depth = rs_depth[rs_turn];
                             id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
                                 ? rs_depth[!rs_turn] : nil;
                             int made = 0;
-                            int rs_show_real = (!rs_layered && !rs_learnt_ready);
-                            if (rs_show_real) {
-                                id<MTLBlitCommandEncoder> rbe = [cb_interp blitCommandEncoder];
-                                [rbe waitForFence:fence];
-                                [rbe copyFromTexture:src toTexture:rs_dst];
-                                [rbe updateFence:fence];
-                                [rbe endEncoding];
+                            if (!rs_layered && !rs_learnt_ready) {
+                                // Advance the real-frame history while HUD learning is still in progress.
                                 rs_need_history_reset = 1;
-                                made = 1;
                             } else {
                                 id<MTLBuffer> wbuf = (rs_wires_valid && rs_wires && rs_wires_w == (u64)out_w && rs_wires_h == (u64)out_h) ? rs_wires : nil;
                                 rs_wires_valid = 0;
@@ -1000,7 +998,6 @@ static NTSTATUS present(void *p)
                                 }
                             }
                             if (made > 0) {
-                                rs_depth_used = rs_depth_no[rs_turn];
                                 id<MTLTexture> itarget = drawable_interp.texture;
                                 MTLRenderPassDescriptor *ipass = [MTLRenderPassDescriptor renderPassDescriptor];
                                 ipass.colorAttachments[0].texture = itarget;
@@ -1058,14 +1055,20 @@ static NTSTATUS present(void *p)
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (m3, %lux%lu -> %lux%lu, %s, hud=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
-                                            rs_layered ? "layer" : (rs_learnt_ready ? "learnt" : "learning"),
+                                            rs_layered ? "layer" : "learnt",
                                             a->pq ? ", HDR10" : ", SDR");
                                 });
-                                fg_need_reset = 0;
-                                rs_prev_layered = (int)rs_layered;
                                 fg_paced_real = bail_hold ? 0 : 1;
                                 fg_pace_dt = bail_hold ? 0.0 : half_dt;
                                 present_src = split ? src : rs_cur;
+                            } else if (made == 0) {
+                                commit_timed(cb_interp);
+                            }
+                            if (made >= 0) {
+                                rs_depth_used = rs_depth_no[rs_turn];
+                                rs_history_advanced = 1;
+                                fg_need_reset = 0;
+                                rs_prev_layered = (int)rs_layered;
                                 id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
                                 u64 tmp_u;
                                 tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
@@ -1079,12 +1082,6 @@ static NTSTATUS present(void *p)
                                     tmp_u = rs_work_pfmt; rs_work_pfmt = rs_work_cfmt; rs_work_cfmt = tmp_u;
                                     tmp_u = rs_work_pusage; rs_work_pusage = rs_work_cusage; rs_work_cusage = tmp_u;
                                 }
-                                drawable_interp = nil;
-                            } else if (made == 0) {
-                                rs_depth_used = rs_depth_no[rs_turn];
-                                commit_timed(cb_interp);
-                                fg_need_reset = 0;
-                                rs_prev_layered = (int)rs_layered;
                                 drawable_interp = nil;
                             }
                         } else {
@@ -1475,7 +1472,7 @@ static NTSTATUS present(void *p)
                                "needs the temporal upscaler: upscaler = temporal in settings.ini, HAYT_FIDELITYFX_METALFX=temporal)");
             }
         }
-        if (fg_project_enabled && !fg_seeded_this_frame && !fg_paced_real && !fg_bailed) {
+        if (fg_project_enabled && !rs_history_advanced && !fg_seeded_this_frame && !fg_paced_real && !fg_bailed) {
             fg_drop_projection();
             atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
             fg_need_reset = 1;
