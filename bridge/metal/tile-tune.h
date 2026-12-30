@@ -3,9 +3,12 @@
 #define HAYT_TILE_TUNE_H
 #include <math.h>
 #include <stdint.h>
+#include <stdlib.h>
 #include <string.h>
 
-enum { TT_ARMS = 4, TT_SLOTS = 256, TT_WAYS = 4, TT_MIN_ROUNDS = 8, TT_SCHEMA = 2 };
+enum { TT_ARMS = 4, TT_MIN_CAPACITY = 256, TT_MAX_CAPACITY = 4096, TT_TICKET_BITS = 12,
+    TT_MIN_ROUNDS = 8, TT_SCHEMA = 2, TT_GHOST_BUCKETS = 2048, TT_COSTLY_BUCKETS = 512 };
+_Static_assert(TT_MAX_CAPACITY == (1 << TT_TICKET_BITS), "tile ticket must cover every slot");
 enum tt_mode { TT_OFF, TT_LEARN, TT_USE };
 enum tt_event { TT_UNCHANGED, TT_SELECTED, TT_REGRESSION };
 enum tt_side { TT_DRIVER, TT_32X32, TT_16X16, TT_32X16 };
@@ -25,22 +28,28 @@ struct tt_arm_stats {
 struct tt_class {
     struct tt_key key;
     struct tt_arm_stats arm[TT_ARMS];
-    uint64_t visits, last_use, next_visit, started_ns, ticket;
+    uint64_t visits, last_use, next_visit, started_ns, ticket, prior_visits;
     double round_us[TT_ARMS];
     unsigned rounds, evidence, remaining, pending_arm, preferred, settled, audit, regressions, slow_rounds;
     unsigned cheap_rounds, discarded_rounds, control, baseline_observed;
     unsigned observed[TT_ARMS];
+    uint16_t heat;
+    uint8_t relearning;
 };
 
+struct tt_ghost { uint64_t hash, step; };
+struct tt_ghost_bucket { struct tt_ghost ways[2]; };
 struct tt_research;
 
 struct tt_db {
-    struct tt_class classes[TT_SLOTS];
+    struct tt_class *classes;
+    struct tt_ghost_bucket *probation;
+    unsigned capacity, ways, set_mask, resident;
     uint64_t step, serial, next_probe_ns, hits, misses, evictions, discoveries, probes, expired;
     uint64_t changes, regressions, refused, save_count, loaded, ineligible;
     struct tt_research *research;
     uint32_t random;
-    int changed, suspended;
+    int value_retention, changed, suspended;
 };
 
 struct tt_choice { unsigned side, preferred; uint64_t ticket; };
@@ -61,6 +70,43 @@ static inline uint64_t tt_hash(const void *p, size_t n)
 static inline unsigned tt_bucket(uint64_t n)
 {
     return n ? 64u - (unsigned)__builtin_clzll(n) : 0;
+}
+
+static inline int tt_valid_layout(unsigned capacity, unsigned ways)
+{
+    return capacity >= TT_MIN_CAPACITY && capacity <= TT_MAX_CAPACITY && !(capacity & (capacity - 1))
+        && (ways == 4 || ways == 8);
+}
+
+static inline int tt_init(struct tt_db *db, unsigned capacity, unsigned ways, int admission, int retention)
+{
+    if (!tt_valid_layout(capacity, ways)) return 0;
+    struct tt_class *classes = calloc(capacity, sizeof(*classes));
+    struct tt_ghost_bucket *probation = admission ? calloc(TT_GHOST_BUCKETS + TT_COSTLY_BUCKETS, sizeof(*probation)) : NULL;
+    if (!classes || (admission && !probation)) { free(classes); free(probation); return 0; }
+    *db = (struct tt_db){.classes = classes, .probation = probation, .capacity = capacity,
+        .ways = ways, .set_mask = capacity / ways - 1, .value_retention = retention};
+    return 1;
+}
+
+static inline void tt_destroy(struct tt_db *db)
+{
+    free(db->probation);
+    free(db->classes);
+    *db = (struct tt_db){0};
+}
+
+static inline unsigned tt_set(const struct tt_db *db, uint64_t hash)
+{
+    // Retain the original low set bits, then split those sets at larger capacities.
+    return (unsigned)((hash >> 56) | ((hash >> 40) & 0xff00)) & db->set_mask;
+}
+
+static inline uint64_t tt_spread(uint64_t hash)
+{
+    hash = (hash ^ (hash >> 30)) * UINT64_C(0xbf58476d1ce4e5b9);
+    hash = (hash ^ (hash >> 27)) * UINT64_C(0x94d049bb133111eb);
+    return hash ^ (hash >> 31);
 }
 
 static inline int tt_key_valid(const struct tt_key *key)
@@ -86,32 +132,109 @@ static inline unsigned tt_best(const struct tt_class *c)
     return best;
 }
 
+static inline unsigned tt_heat(const struct tt_class *c, uint64_t step)
+{
+    uint64_t age = (step >> 10) - (c->last_use >> 10);
+    return age < 16 ? c->heat >> age : 0;
+}
+
 #include "tile-tune-telemetry.h"
 
-static inline struct tt_class *tt_lookup_hashed(struct tt_db *db, const struct tt_key *key, uint64_t hash, int create)
+static inline struct tt_class *tt_find(struct tt_db *db, const struct tt_key *key, unsigned set)
 {
-    unsigned set = (unsigned)(hash >> 56) % (TT_SLOTS / TT_WAYS);
-    struct tt_class *victim = NULL;
-    for (unsigned i = set * TT_WAYS; i < (set + 1) * TT_WAYS; i++) {
+    for (unsigned i = set * db->ways; i < (set + 1) * db->ways; i++) {
         struct tt_class *c = &db->classes[i];
         if (c->key.pipelines && !memcmp(&c->key, key, sizeof(*key))) return c;
-        // Prefer unused ways, then older classes with no established choice.
-        if (c->ticket) continue;
-        if (!victim || (victim->key.pipelines && (!c->key.pipelines
-            || c->settled < victim->settled
-            || (c->settled == victim->settled && c->last_use < victim->last_use)))) victim = c;
     }
-    if (!create || !victim) return NULL;
-    if (db->research) tt_research_replace(db->research, victim, (unsigned)(victim - db->classes));
-    if (victim->key.pipelines) db->evictions++;
-    *victim = (struct tt_class){.key = *key, .preferred = key->baseline, .next_visit = 12, .control = TT_ARMS};
-    db->discoveries++;
+    return NULL;
+}
+
+static inline struct tt_class *tt_lookup(struct tt_db *db, const struct tt_key *key)
+{
+    return db->classes ? tt_find(db, key, tt_set(db, tt_hash(key, sizeof(*key)))) : NULL;
+}
+
+static inline double tt_retention_score(const struct tt_class *c, uint64_t step)
+{
+    // Keep useful baselines and partial learning. Give recurrent gains more weight.
+    // Even a confident decision loses its protection after enough idle accesses.
+    uint64_t age = (step - c->last_use) >> 12;
+    unsigned heat = tt_heat(c, step);
+    double gain = c->preferred == c->key.baseline ? 0 : c->arm[c->preferred].gain_us;
+    gain = gain > 0 ? gain : 0;
+    double evidence = (c->evidence + (c->settled ? 16 : 0)) * 2;
+    return heat + (age < 8 ? (evidence + gain * (1 + tt_bucket(heat))) / (1u << age) : 0);
+}
+
+static inline struct tt_class *tt_victim(struct tt_db *db, unsigned set, uint64_t now)
+{
+    struct tt_class *victim = NULL;
+    double lowest = 0;
+    for (unsigned i = set * db->ways; i < (set + 1) * db->ways; i++) {
+        struct tt_class *c = &db->classes[i];
+        if (!c->key.pipelines) return c;
+        if (c->ticket && (!db->value_retention || now - c->started_ns <= UINT64_C(3000000000))) continue;
+        if (db->value_retention) {
+            double score = tt_retention_score(c, db->step);
+            if (victim && (score > lowest || (score == lowest && c->last_use >= victim->last_use))) continue;
+            lowest = score;
+        } else if (victim && (c->settled > victim->settled
+            || (c->settled == victim->settled && c->last_use >= victim->last_use))) continue;
+        victim = c;
+    }
     return victim;
 }
 
-static inline struct tt_class *tt_lookup(struct tt_db *db, const struct tt_key *key, int create)
+static inline int tt_second_touch(struct tt_db *db, const struct tt_key *key, uint64_t hash)
 {
-    return tt_lookup_hashed(db, key, tt_hash(key, sizeof(*key)), create);
+    // Reserve a separate history for passes whose geometry or target suggests
+    // higher cost. Long gaps are tolerated without probing a one-off pass.
+    int costly = key->work >= 16 || key->instances >= 12
+        || (key->draws >= 3 && (uint64_t)key->width * key->height >= 2000000);
+    unsigned count = costly ? TT_COSTLY_BUCKETS : TT_GHOST_BUCKETS;
+    unsigned index = (costly ? TT_GHOST_BUCKETS : 0) + ((unsigned)tt_spread(hash) & (count - 1));
+    struct tt_ghost *ways = db->probation[index].ways;
+    uint64_t age_limit = costly ? 262144 : 65536;
+    for (unsigned i = 0; i < 2; i++) {
+        if (!ways[i].step || ways[i].hash != hash) continue;
+        int recent = db->step - ways[i].step <= age_limit;
+        ways[i].step = db->step;
+        return recent;
+    }
+    unsigned oldest = ways[0].step <= ways[1].step ? 0 : 1;
+    ways[oldest] = (struct tt_ghost){hash, db->step};
+    return 0;
+}
+
+static inline struct tt_class *tt_admit(struct tt_db *db, const struct tt_key *key, uint64_t hash,
+                                        unsigned set, uint64_t now)
+{
+    if (db->probation) {
+        int recent = tt_second_touch(db, key, hash);
+        if (db->research) {
+            db->research->probation_hits += recent;
+            db->research->probation_rejections += !recent;
+        }
+        if (!recent) return NULL;
+    }
+    struct tt_class *victim = tt_victim(db, set, now);
+    if (!victim) {
+        if (db->research) db->research->blocked_admissions++;
+        return NULL;
+    }
+    int relearning = tt_research_readmit(db, hash);
+    if (victim->key.pipelines) {
+        if (db->research) tt_research_replace(db, victim, (unsigned)(victim - db->classes));
+        if (victim->ticket) {
+            db->expired++;
+            if (db->research) db->research->expired++;
+        }
+        db->evictions++;
+    } else db->resident++;
+    *victim = (struct tt_class){.key = *key, .preferred = key->baseline, .next_visit = 12,
+        .control = TT_ARMS, .relearning = relearning};
+    db->discoveries++;
+    return victim;
 }
 
 static inline void tt_research_choice(struct tt_interval *interval, const struct tt_class *c, int probe)
@@ -143,15 +266,17 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
                                          int can_probe, uint64_t now)
 {
     struct tt_choice choice = {.side = key->baseline, .preferred = key->baseline};
-    if (mode == TT_OFF || db->suspended || !tt_key_valid(key)) return choice;
+    if (mode == TT_OFF || db->suspended || !db->classes || !tt_key_valid(key)) return choice;
     uint64_t hash = tt_hash(key, sizeof(*key));
     struct tt_research *research = db->research;
     if (research) tt_research_key(research, hash);
-    struct tt_class *c = tt_lookup_hashed(db, key, hash, 0);
+    if (mode == TT_LEARN) db->step++;
+    unsigned set = tt_set(db, hash);
+    struct tt_class *c = tt_find(db, key, set);
     if (c) db->hits++;
     else {
         db->misses++;
-        if (mode == TT_LEARN) c = tt_lookup_hashed(db, key, hash, 1);
+        if (mode == TT_LEARN) c = tt_admit(db, key, hash, set, now);
     }
     if (!c) {
         if (research) research->denied++;
@@ -161,7 +286,11 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
     if (interval) interval->visits++;
     choice.side = choice.preferred = c->preferred;
     if (mode != TT_LEARN) { tt_research_choice(interval, c, 0); return choice; }
-    c->last_use = ++db->step;
+    if (db->value_retention || research) {
+        unsigned heat = tt_heat(c, db->step);
+        c->heat = heat < UINT16_MAX ? heat + 1 : heat;
+    }
+    c->last_use = db->step;
     c->visits++;
     if ((c->ticket || c->remaining) && now - c->started_ns > UINT64_C(3000000000)) {
         if (c->ticket) c->arm[c->pending_arm].rejected++;
@@ -171,7 +300,8 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
         tt_retry(c, 0);
         db->changed = 1;
     }
-    if (!can_probe || c->ticket || c->visits < c->next_visit || now < db->next_probe_ns) {
+    if (!can_probe || c->ticket || c->visits < c->next_visit || now < db->next_probe_ns
+        || db->serial == (UINT64_MAX >> TT_TICKET_BITS)) {
         tt_research_choice(interval, c, 0);
         return choice;
     }
@@ -186,7 +316,7 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
         if (!rank--) break;
     }
     c->pending_arm = arm;
-    c->ticket = (++db->serial << 8) | (uint64_t)(c - db->classes);
+    c->ticket = (++db->serial << TT_TICKET_BITS) | (uint64_t)(c - db->classes);
     db->next_probe_ns = now + UINT64_C(2000000);
     db->probes++;
     choice.side = arm;
@@ -216,11 +346,18 @@ static inline void tt_clear_evidence(struct tt_class *c)
     c->preferred = c->key.baseline;
 }
 
+static inline struct tt_class *tt_ticket_class(struct tt_db *db, uint64_t ticket)
+{
+    unsigned slot = (unsigned)(ticket & (TT_MAX_CAPACITY - 1));
+    if (!ticket || slot >= db->capacity) return NULL;
+    struct tt_class *c = &db->classes[slot];
+    return c->ticket == ticket ? c : NULL;
+}
+
 static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint64_t now, double us, unsigned observed)
 {
-    if (!ticket) return TT_UNCHANGED;
-    struct tt_class *c = &db->classes[ticket & (TT_SLOTS - 1)];
-    if (c->ticket != ticket) return TT_UNCHANGED;
+    struct tt_class *c = tt_ticket_class(db, ticket);
+    if (!c) return TT_UNCHANGED;
     c->ticket = 0;
     unsigned arm = c->pending_arm;
     struct tt_arm_stats *s = &c->arm[arm];
@@ -309,7 +446,10 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     }
     c->evidence++;
     c->rounds++;
-    if (db->research) db->research->accepted++;
+    if (db->research) {
+        db->research->accepted++;
+        db->research->relearning_rounds += c->relearning != 0;
+    }
     for (unsigned i = 0; i < TT_ARMS; i++) {
         if (!(c->key.arms & (1u << i))) continue;
         struct tt_arm_stats *a = &c->arm[i];
@@ -323,6 +463,10 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     unsigned best = tt_best(c);
     if (best != c->key.baseline) c->preferred = best;
     c->settled = c->preferred != c->key.baseline || tt_baseline_confident(c);
+    if (db->research && c->relearning && c->settled) {
+        db->research->relearned++;
+        c->relearning = 0;
+    }
     if (!c->settled || old != c->preferred) c->audit = 0;
     else if (c->audit < 3) c->audit++;
     tt_retry(c, c->settled ? 32u << c->audit : c->evidence < 12 ? 4 : 24);

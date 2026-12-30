@@ -31,19 +31,22 @@ static enum tt_mode tt_requested(void)
 
 static void tt_save(void)
 {
-    struct tt_db *snapshot = malloc(sizeof(*snapshot));
+    size_t bytes = tt_live.capacity * sizeof(*tt_live.classes);
+    struct tt_class *classes = malloc(bytes);
     os_unfair_lock_lock(&tt_lock);
-    if (!snapshot || !tt_live.changed) {
+    if (!classes || !tt_live.changed) {
         tt_save_pending = 0;
         os_unfair_lock_unlock(&tt_lock);
-        free(snapshot);
+        free(classes);
         return;
     }
-    *snapshot = tt_live;
+    struct tt_db snapshot = tt_live;
+    memcpy(classes, tt_live.classes, bytes);
+    snapshot.classes = classes;
     tt_live.changed = 0;
     os_unfair_lock_unlock(&tt_lock);
-    BOOL ok = tt_write_cache(tt_path, tt_compat, snapshot);
-    free(snapshot);
+    BOOL ok = tt_write_cache(tt_path, tt_compat, &snapshot);
+    free(classes);
     os_unfair_lock_lock(&tt_lock);
     if (ok) tt_live.save_count++;
     else tt_live.changed = 1;
@@ -67,7 +70,7 @@ static void tt_open_cache(NSString *root, id<MTLDevice> gpu, int family) API_AVA
     if (sysctlbyname("hw.model", model, &n, NULL, 0)) model[0] = 0;
     tt_compat = [NSString stringWithFormat:@"bridge Apple 10 | %@ | %s | %@ | %@",
         gpu.name, model, NSProcessInfo.processInfo.operatingSystemVersionString, root.lastPathComponent];
-    tt_path = [root stringByAppendingPathComponent:@"render-tile-tuning.json"];
+    tt_path = [root stringByAppendingPathComponent:@"render-tile-tuning-compact.json"];
     if (requested == TT_LEARN && !(tt_frequency = [gpu queryTimestampFrequency])) {
         requested = TT_USE;
         fprintf(stderr, "hayt_metal: tile tune has no GPU timestamp frequency, using read-only mode\n");
@@ -82,15 +85,26 @@ static void tt_open_cache(NSString *root, id<MTLDevice> gpu, int family) API_AVA
             fprintf(stderr, "hayt_metal: tile tune cache writer unavailable, using read-only mode\n");
         }
     }
-    int loaded = tt_read_cache(tt_path, tt_compat, &tt_live);
+    if (!tt_init_configured(&tt_live, requested)) {
+        if (tt_file_lock >= 0) { close(tt_file_lock); tt_file_lock = -1; }
+        fprintf(stderr, "hayt_metal: tile tune cache allocation failed\n");
+        return;
+    }
+    NSString *seed_path = tt_path;
+    if (![[NSFileManager defaultManager] fileExistsAtPath:tt_path])
+        seed_path = [root stringByAppendingPathComponent:@"render-tile-tuning.json"];
+    int loaded = tt_read_cache(seed_path, tt_compat, &tt_live);
     tt_active = requested;
     if (tt_active == TT_LEARN) {
         tt_live.random = arc4random();
         tt_queue = dispatch_queue_create("hayt.metal.tile_tune_save", DISPATCH_QUEUE_SERIAL);
         atexit(tt_save_at_exit);
     }
-    fprintf(stderr, "hayt_metal: tile tune %s loaded=%d cache=%s (candidate mask: driver/32x32/16x16/32x16)\n",
-        tt_active == TT_LEARN ? "learn" : "use", loaded, tt_path.UTF8String);
+    fprintf(stderr, "hayt_metal: tile tune %s loaded=%d cache=%s capacity=%u ways=%u admission=%d retention=%d (candidate mask: driver/32x32/16x16/32x16)\n",
+        tt_active == TT_LEARN ? "learn" : "use", loaded, tt_path.UTF8String, tt_live.capacity, tt_live.ways,
+        tt_live.probation != NULL, tt_live.value_retention);
+    if (loaded > 0 && ![seed_path isEqual:tt_path])
+        fprintf(stderr, "hayt_metal: tile tune read legacy seed %s\n", seed_path.UTF8String);
     tt_research_open();
 }
 
@@ -107,7 +121,7 @@ static void tt_complete(uint64_t ticket, double us, unsigned observed)
     if (!ticket) return;
     uint64_t now = now_ns();
     os_unfair_lock_lock(&tt_lock);
-    struct tt_class *c = &tt_live.classes[ticket & (TT_SLOTS - 1)];
+    struct tt_class *c = tt_ticket_class(&tt_live, ticket);
     enum tt_event change = tt_feedback(&tt_live, ticket, now, us, observed);
     if (change && tt_reported_changes++ < 12) {
         fprintf(stderr, "hayt_metal: tile tune %s %ux%u pipelines=%016llx side=%u rounds=%u evidence=%u gain_us=%.2f\n",
@@ -126,7 +140,7 @@ static void tt_maintenance(uint64_t now)
     if (now - tt_last_report >= UINT64_C(30000000000)) {
         unsigned resident = 0, settled = 0, learning = 0;
         uint64_t valid = 0, rejected = 0;
-        for (unsigned i = 0; i < TT_SLOTS; i++) {
+        for (unsigned i = 0; i < tt_live.capacity; i++) {
             const struct tt_class *c = &tt_live.classes[i];
             if (!c->key.pipelines) continue;
             resident++;
@@ -165,7 +179,7 @@ static void tt_gpu_fault(void)
     if (!tt_live.suspended) {
         tt_live.suspended = 1;
         if (tt_active == TT_LEARN) {
-            for (unsigned i = 0; i < TT_SLOTS; i++) {
+            for (unsigned i = 0; i < tt_live.capacity; i++) {
                 struct tt_class *c = &tt_live.classes[i];
                 if (c->preferred != c->key.baseline || c->ticket) tt_clear_evidence(c);
                 c->ticket = 0;

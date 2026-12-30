@@ -1274,6 +1274,10 @@ pub const REGISTRY: &[SettingSpec] = &[
     SettingSpec { key: "HAYT_METAL_TILE_APPLE10", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_SCAN", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_TUNE", category: SettingCategory::DiagnosticOrExperimental, default_value: "off", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_CAPACITY", category: SettingCategory::DiagnosticOrExperimental, default_value: "1024", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_WAYS", category: SettingCategory::DiagnosticOrExperimental, default_value: "8", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_ADMISSION", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
+    SettingSpec { key: "HAYT_METAL_TILE_RETENTION", category: SettingCategory::DiagnosticOrExperimental, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_TILE_TELEMETRY", category: SettingCategory::DiagnosticOrExperimental, default_value: "0", affects_shader_cache: false },
     SettingSpec { key: "HAYT_METAL_OCCLUSION", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: false },
     SettingSpec { key: "HAYT_SUPEROPT", category: SettingCategory::EngineBaseline, default_value: "1", affects_shader_cache: true },
@@ -3860,6 +3864,8 @@ mod tests {
                         );
                         // Invariant 15: Opt-in experiments stay off by default
                         assert_eq!(resolved.get("HAYT_METAL_TILE_TUNE"), "off");
+                        assert_eq!(resolved.get("HAYT_METAL_TILE_CAPACITY"), "1024");
+                        assert_eq!(resolved.get("HAYT_METAL_TILE_WAYS"), "8");
                         for key in [
                             "HAYT_PRO_LOOK",
                             "HAYT_FULL_REFLECTIONS",

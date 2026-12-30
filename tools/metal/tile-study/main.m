@@ -283,12 +283,12 @@ static void study(id<MTLDevice> d, struct Workload w, int rounds, uint32_t seed,
                 enum tt_event event = tt_feedback(db, choice.ticket, clock_gettime_nsec_np(CLOCK_MONOTONIC),
                     t.pass_us, tt_observed_size(t.width, t.height));
                 if (event) fprintf(stderr, "%s: trial %d choice=%u (%s)\n", w.name, round + 1,
-                    tt_lookup(db, &key, 0)->preferred, event == TT_REGRESSION ? "fallback" : "selected");
+                    tt_lookup(db, &key)->preferred, event == TT_REGRESSION ? "fallback" : "selected");
                 printf("%s,%d,%u,%u,%u,%lu,%lu,%.3f,%.3f\n", w.name, round, choice.side,
                     choice.preferred, choice.ticket != 0, t.width, t.height, t.pass_us, t.buffer_us);
             }
         }
-        struct tt_class *result = eligible ? tt_lookup(db, &key, 0) : NULL;
+        struct tt_class *result = eligible ? tt_lookup(db, &key) : NULL;
         fprintf(stderr, "%s: pipeline=%016llx eligible=%d preferred=%u rounds=%u evidence=%u\n",
             w.name, (unsigned long long)key.pipelines, eligible, result ? result->preferred : 0,
             result ? result->rounds : 0, result ? result->evidence : 0);
@@ -373,16 +373,18 @@ int main(int argc, char **argv)
         REQUIRE(d && [d supportsFamily:MTLGPUFamilyMetal4], "a live Metal 4 device is required");
         fprintf(stderr, "%s, %s, rounds=%d, seed=%u\n", d.name.UTF8String,
             NSProcessInfo.processInfo.operatingSystemVersionString.UTF8String, rounds, seed);
-        struct tt_db *db = tune ? calloc(1, sizeof(*db)) : NULL;
-        REQUIRE(!tune || (db && [d supportsFamily:MTLGPUFamilyApple10]
+        struct tt_db storage = {0};
+        struct tt_db *db = tune ? &storage : NULL;
+        REQUIRE(!tune || ([d supportsFamily:MTLGPUFamilyApple10]
             && ![d supportsFamily:(MTLGPUFamily)1011]), "autotune study requires Apple 10");
+        REQUIRE(mode == TT_OFF || tt_init_configured(db, mode), "could not allocate tile study cache");
         NSString *cache = argc == 6 ? [NSString stringWithUTF8String:argv[5]] : nil;
         NSString *compat = [NSString stringWithFormat:@"standalone | %@ | %@", d.name,
             NSProcessInfo.processInfo.operatingSystemVersionString];
         if (db) {
             db->random = seed;
             int loaded = cache ? tt_read_cache(cache, compat, db) : 0;
-            fprintf(stderr, "standalone tile tune loaded=%d mode=%s\n", loaded, action);
+            fprintf(stderr, "standalone tile tune loaded=%d mode=%s capacity=%u ways=%u\n", loaded, action, db->capacity, db->ways);
             puts("case,round,arm,preferred,profiled,encoder_tile_width,encoder_tile_height,pass_us,buffer_us");
         } else {
             puts("case,round,position,arm,encoder_tile_width,encoder_tile_height,pass_us,buffer_us");
@@ -395,7 +397,7 @@ int main(int argc, char **argv)
         }
         REQUIRE(matched, "no case matches '%s'", prefix);
         if (mode == TT_LEARN) REQUIRE(tt_write_cache(cache, compat, db), "could not write tile study cache");
-        free(db);
+        if (db) tt_destroy(db);
     }
     return 0;
 }

@@ -2471,6 +2471,10 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                 }
                 uint64_t probe = 0;
                 if (tune_mode) {
+                    // The submit lock serializes this sampling cursor. Use the
+                    // existing tuner lock to publish measurements with the lookup.
+                    static unsigned tt_cpu_cursor;
+                    uint64_t classify_start = tt_live.research && !(tt_cpu_cursor++ & 1023) ? now_ns() : 0;
                     struct tt_key key = {.pipelines = tt_mix(facts.tune_work.signature, facts.tune_work.draw_flags),
                         .draws = tt_bucket(facts.table_draws.draws), .instances = tt_bucket(facts.table_draws.instances),
                         .work = tt_bucket(facts.tune_work.elements), .indirect = tt_bucket(facts.tune_work.indirect),
@@ -2481,8 +2485,15 @@ static NTSTATUS submit_mtl4_impl(struct submit_args *a) API_AVAILABLE(macos(26.0
                         for (unsigned i = 0; i < 8; i++) colors |= (unsigned)(o[i * 5] != 0) << i;
                         unsigned depth_stencil = (o[40] != 0) | (unsigned)(o[44] != 0) << 1;
                         if (tt_pass_attachments(rpd4, colors, depth_stencil, &key)) {
+                            uint64_t classify_end = classify_start ? now_ns() : 0;
                             os_unfair_lock_lock(&tt_lock);
+                            uint64_t lookup_start = classify_start ? now_ns() : 0;
                             struct tt_choice choice = tt_choose(&tt_live, tune_mode, &key, !tune_sampled && gt_n < GT_MAX, tune_now);
+                            if (lookup_start) {
+                                tt_live.research->timing_samples++;
+                                tt_live.research->classification_ns += classify_end - classify_start;
+                                tt_live.research->lookup_ns += now_ns() - lookup_start;
+                            }
                             os_unfair_lock_unlock(&tt_lock);
                             if (choice.ticket && !gt4_heap) gt4_heap = mtl4_gt_acquire_heap(a->words);
                             if (choice.ticket && !gt4_heap) {
