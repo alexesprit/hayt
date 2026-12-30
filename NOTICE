@@ -54,6 +54,9 @@ Adapted code
 - crates/hayt-gpu/src/mac_switches.rs (`AIR_BOUNDS_DEFAULT_MARKS`): the list of
   particle programs that keep their bounds checks, adapted from HybridMac
   (https://github.com/TheHandsomeShr3k/HybridMac, GPL-3.0-or-later).
+- apps/hayt/src/probe_spacing.rs: keeping the light probes' spacing limit after
+  the finest GI quality, adapted from kali113's `ab/probe-spacing` branch and
+  WinMac PR #754 (GPL-3.0-or-later), adding the `HAYT_PROBE_SPACING` switch.
 
 Included third-party material
 -----------------------------
