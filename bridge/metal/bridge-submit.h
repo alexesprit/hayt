@@ -20,6 +20,7 @@ static inline id<MTLBuffer> hayt_rog_anchor_get(void)
     return hayt_rog_anchor_buf;
 }
 #include "mtl4-cmd-state.h"
+#include "fg-scene.h"
 #include "mtl4-fx.h"
 #include "mtl4-cmd-submit.h"
 #include "arm64-wine.h"
@@ -35,7 +36,11 @@ static NTSTATUS submit(void *p)
         pthread_mutex_lock(&submit_lock);
         if (fg_composite_target) {
             unsigned later = fg_tail_target_write_op(fg_composite_target, w, 0, a->words);
-            if (later) { fg_ui_note_late(fg_composite_target, later); fg_composite_target = nil; }
+            if (later) {
+                fg_ui_note_late(fg_composite_target, later);
+                fg_composite_target = nil;
+                fg_scene_taken = fg_scene_shown = NO;
+            }
         }
         fg_ui_note_stream(w, a->words);
         id<MTLCommandBuffer> commands = nil;
@@ -803,7 +808,6 @@ static NTSTATUS submit(void *p)
                 if (len != 16) { ok = 0; break; }
                 if (fg_pass_capture_enabled()) {
                     fg_temporal_seen = 1;
-                    fg_snap_from_pass = 0;
                     atomic_store_explicit(&fg_pass_ready, 0, memory_order_release);
                 }
                 id<MTLTexture> color_tex = o[0] ? OBJ(o[0]) : nil;
@@ -1108,9 +1112,8 @@ static NTSTATUS submit(void *p)
                             if (!cb_retain) cb_retain = [NSMutableArray new];
                             id<MTLTexture> snap_d = nil;
                             id<MTLTexture> snap_m = nil;
+                            int turn = !rs_turn;
                             if (use_rs_snap) {
-                                int turn = rs_turn = !rs_turn;
-                                rs_depth_no[turn] = ++rs_depth_count;
                                 snap_d = mfx_ensure_private_tex(
                                     &rs_depth[turn], &rs_depth_w[turn], &rs_depth_h[turn], &rs_depth_fmt[turn], &rs_depth_usage[turn],
                                     sw, sh, MTLPixelFormatR32Float,
@@ -1193,6 +1196,16 @@ static NTSTATUS submit(void *p)
                                         fprintf(stderr, "V2 motion output readback unavailable\n");
                                     }
                                 }
+                                if (use_rs_snap) {
+                                    rs_turn = turn;
+                                    rs_depth_no[turn] = ++rs_depth_count;
+                                }
+                                fg_snap_from_pass = 0;
+                                fg_snap_redstone = use_rs_snap;
+                                fg_snap_jitter_known = isfinite(jx) && isfinite(jy);
+                                fg_snap_jitter_x = jx;
+                                fg_snap_jitter_y = jy;
+                                fg_snap_dejittered = did_mfx;
                                 fg_snap_w = sw;
                                 fg_snap_h = sh;
                                 fg_snap_mv_sx = smv_sx;
@@ -1349,7 +1362,8 @@ static NTSTATUS submit(void *p)
                     cur_begin = o; adj = 0; adj_bar = 0;
                 }
                 if (len != 53) { ok = 0; break; }
-                if (fg_ui_split_enabled && mfx_fg_enabled
+                BOOL take_scene = fg_scene_pass(o, w, at + len, a->words);
+                if (!fg_scene_shown && fg_ui_split_enabled && fg_inputs_requested()
                     && (atomic_load_explicit(&fg_snap_valid, memory_order_acquire)
                         || atomic_load_explicit(&fg_pass_ready, memory_order_acquire))) {
                     u64 pipe = fg_composite_pipeline(o, w, at + len, a->words);
@@ -1374,8 +1388,7 @@ static NTSTATUS submit(void *p)
                         }
                     }
                 }
-#if HAYT_HAVE_MTL4FX // fg-scene.h comes with mtl4-fx.h
-                if (mfx_redstone_enabled && fg_scene_pass(o, w, at + len, a->words)) {
+                if (take_scene) {
                     id<MTLTexture> scene = OBJ(o[0]), slayer = fg_scene_layer;
                     if (!cb_retain) cb_retain = [NSMutableArray new];
                     id<MTLTexture> cur_c = mfx_ensure_private_tex(&fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
@@ -1400,7 +1413,6 @@ static NTSTATUS submit(void *p)
                     }
                     fg_scene_layer = nil;
                 }
-#endif
                 // HAYT_METAL_GPU_TIMES=3: what the first passes on targets 3000 texels wide or more are made of.
                 { static int big = -1; static _Atomic int said;
                   if (big < 0) { const char *e = getenv("HAYT_METAL_GPU_TIMES"); big = e && atoi(e) >= 3; }
@@ -2609,7 +2621,7 @@ static NTSTATUS submit(void *p)
 #undef BLIT
 #undef FLUSH_PRE_MFX
         if (!ok) {
-            fg_composite_target = nil;
+            fg_input_discard();
             a->bad = at;
             if (rt_scratch_serial_slot) *rt_scratch_serial_slot = 0;
             pthread_mutex_unlock(&submit_lock);

@@ -34,6 +34,7 @@ static u64 fg_mv_w, fg_mv_h, fg_mv_fmt, fg_mv_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
 static float fg_snap_mv_sx, fg_snap_mv_sy, fg_snap_near, fg_snap_far, fg_snap_fov, fg_snap_dt;
 static int fg_snap_depth_rev, fg_snap_reset;
+static BOOL fg_snap_jitter_known, fg_snap_dejittered, fg_snap_redstone;
 static _Atomic int fg_snap_valid;
 static int fg_mv_scale_custom;
 static float fg_mv_sx = 1.0f, fg_mv_sy = 1.0f;

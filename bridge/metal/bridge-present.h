@@ -44,9 +44,7 @@ static NTSTATUS panel(void *p)
             if (was != mfx_fg_enabled) {
                 fg_present_stop(NO);
                 // A history starts over; turned off, the snapshots of the frame in hand are not used.
-                atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
-                atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
-                fg_need_reset = 1;
+                fg_input_discard();
                 fg_drop_projection();
                 if (!mfx_fg_enabled) {
                     mtl4_fg_project_release();
@@ -707,6 +705,10 @@ static NTSTATUS present(void *p)
         // Let already-committed copies schedule their presents before any
         // inline frame on a different GPU queue can overtake them.
         if (drop || (!job && !fg_present_stop(NO))) {
+            pthread_mutex_lock(&submit_lock);
+            fg_input_discard();
+            fg_drop_projection();
+            pthread_mutex_unlock(&submit_lock);
             a->cpu_ns = now_ns() - start;
             if (before_fg) pace_frame(a->frame, a->pipes_left, 0, 0, 0);
             return 0;
@@ -754,19 +756,10 @@ static NTSTATUS present(void *p)
         }
         if (!job && !drawable) {
             if (before_fg) pace_frame(a->frame, a->pipes_left, before_real-before_fg, real_ns, 0);
-            if (fg_project_enabled || fg_ui_split_enabled || fg_pass_capture_enabled()) {
-                pthread_mutex_lock(&submit_lock);
-                if (fg_project_enabled) {
-                    fg_drop_projection();
-                    atomic_store_explicit(&fg_snap_valid, 0, memory_order_release);
-                    atomic_store_explicit(&fg_prev_ready, 0, memory_order_release);
-                    fg_need_reset = 1;
-                } else if (fg_ui_split_enabled) {
-                    fg_composite_target = nil;
-                }
-                if (fg_pass_capture_enabled()) fg_pass_reset_frame();
-                pthread_mutex_unlock(&submit_lock);
-            }
+            pthread_mutex_lock(&submit_lock);
+            fg_input_discard();
+            fg_drop_projection();
+            pthread_mutex_unlock(&submit_lock);
             drawable_interp = nil;
             a->cpu_ns = now_ns() - start;
             return 0;
@@ -812,40 +805,32 @@ static NTSTATUS present(void *p)
         id<MTLTexture> present_src = src;
         // The optional overlay is composited independently on both drawables
         // after interpolation. Only the game's final composite belongs in src.
-        BOOL split = fg_composite_target && src && fg_curr_color
-            && (fg_composite_target == src
-                || ((fg_composite_target.parentTexture ?: fg_composite_target) == (src.parentTexture ?: src)
-                    && fg_composite_target.width == src.width && fg_composite_target.height == src.height
-                    && fg_composite_target.pixelFormat == src.pixelFormat));
-        if (before_fg && want_fg && !(a->frame % 120))
-            fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
-                    a->frame, (int)fg_project_enabled, (int)fg_project_failed, fg_composite_target != nil, (int)split, !!a->overlay);
-        BOOL layered = split && fg_scene_shown;
-        if (mfx_redstone_enabled) rs_fg_scene_next(src, a->pq != 0);
-        fg_composite_target = nil;
-        if (mfx_fg_enabled) fg_ui_note_present(src, split || a->overlay);
         int fg_seeded_this_frame = 0;
         int rs_history_advanced = 0;
         BOOL replayGuard = NO;
         int fg_paced_real = 0, fg_bailed = 0;
         double fg_pace_dt = 0.0;
         id<MTLTexture> fg_seed_dst = nil;
+        enum fg_scene_mode seed_mode = FG_SCENE_COMPOSITED;
+        BOOL split = NO;
+        struct fg_frame_inputs inputs = {0};
         if (__builtin_expect((mfx_fg_enabled && mfx_fg_ok) || mfx_redstone_enabled, 0)) {
             int has_snap = atomic_exchange_explicit(&fg_snap_valid, 0, memory_order_acq_rel);
             if (fg_pass_capture_enabled()) {
                 if (!has_snap && src && pipeline) has_snap = fg_pass_capture_m3(src);
                 fg_pass_reset_frame();
             }
-            if (fg_history_from_pass != fg_snap_from_pass) {
-                fg_need_reset = 1;
-                fg_history_from_pass = fg_snap_from_pass;
-            }
-            NSUInteger snap_w = fg_snap_w, snap_h = fg_snap_h;
-            fg_snap_w = 0;
-            fg_snap_h = 0;
+            BOOL captured = fg_composite_target != nil;
+            inputs = fg_take_frame_inputs(a->frame, src,
+                a->overlay && overlay_pipeline ? OBJ(a->overlay) : nil, a->pq != 0, has_snap);
+            split = inputs.color != src;
+            if (before_fg && want_fg && !(a->frame % 120))
+                fprintf(stderr, "pace32 projection frame=%llu enabled=%d failed=%d captured=%d split=%d overlay=%d\n",
+                        a->frame, (int)fg_project_enabled, (int)fg_project_failed, (int)captured, (int)split, !!a->overlay);
+            if (mfx_fg_enabled) fg_ui_note_present(src, split || inputs.overlay);
             BOOL rs_handled = NO;
-            if (mfx_redstone_enabled && has_snap && src && pipeline && rs_depth[rs_turn] && rs_motion) {
-                NSUInteger in_w = snap_w, in_h = snap_h;
+            if (mfx_redstone_enabled && inputs.linear_depth && inputs.depth && inputs.motion && pipeline) {
+                NSUInteger in_w = inputs.depth.width, in_h = inputs.depth.height;
                 NSUInteger out_w = src.width, out_h = src.height;
                 MTLPixelFormat rs_net_fmt = rs_hud_net_format(src.pixelFormat);
                 char rs_why[256] = "";
@@ -867,27 +852,25 @@ static NTSTATUS present(void *p)
                     drawable_interp = nil;
                 } else {
                     rs_handled = YES;
-                    BOOL rs_layered = layered && fg_scene_cover != nil;
-                    BOOL rs_need_conv = (rs_net_fmt != src.pixelFormat);
+                    BOOL rs_layered = inputs.coverage != nil;
+                    BOOL rs_plane = inputs.mode == FG_SCENE_PRESENT_PLANE;
+                    enum fg_scene_mode rs_mode = fg_input_scene_mode(&inputs, rs_layered);
+                    BOOL rs_need_conv = rs_net_fmt != src.pixelFormat;
                     MTLTextureUsage rs_col_u = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
-                    id<MTLTexture> rs_prev = fg_prev_color;
-                    int rs_prev_ok = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                        && rs_prev != nil && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
-                        && fg_prev_fmt == (u64)src.pixelFormat;
-                    int rs_layer_flip = (rs_prev_layered >= 0 && rs_prev_layered != (int)rs_layered);
-                    int rs_pair_reset = fg_need_reset || fg_snap_reset || rs_layer_flip;
-                    if (!rs_prev_ok || !drawable_interp) {
+                    id<MTLTexture> rs_prev = fg_input_previous(&inputs, rs_mode);
+                    int rs_pair_reset = fg_need_reset || inputs.reset;
+                    if (!rs_prev || !drawable_interp) {
                         id<MTLTexture> seed = mfx_ensure_private_tex(
                             &fg_prev_color, &fg_prev_w, &fg_prev_h, &fg_prev_fmt, &fg_prev_usage,
                             out_w, out_h, src.pixelFormat, rs_col_u, nil);
                         if (seed) {
                             fg_seed_dst = seed;
+                            seed_mode = rs_mode;
                             fg_seeded_this_frame = 1;
                             atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
                             fg_need_reset = 1;
                             rs_need_history_reset = 1;
                             rs_work_prev_valid = 0;
-                            rs_prev_layered = (int)rs_layered;
                             fg_prev_time_ns = now_ns();
                         }
                         drawable_interp = nil;
@@ -910,18 +893,18 @@ static NTSTATUS present(void *p)
                         int bail_hold = hitch_skip && elapsed_s > prev_ema * 1.35 && elapsed_s > 0.050;
                         if (skip_interp) {
                             fg_seed_dst = fg_prev_color;
+                            seed_mode = rs_mode;
                             fg_seeded_this_frame = 1;
                             fg_need_reset = 1;
                             rs_need_history_reset = 1;
                             rs_work_prev_valid = 0;
-                            rs_prev_layered = (int)rs_layered;
                             drawable_interp = nil;
                         } else {
                         // The network needs a reset after repeating frames while the HUD learns.
                         // The HUD can still learn from a valid pair of real frames.
                         int rs_reset = rs_pair_reset || rs_need_history_reset;
                         NSMutableArray *rs_retain = [NSMutableArray new];
-                        id<MTLTexture> rs_cur = mfx_ensure_private_tex(
+                        id<MTLTexture> rs_cur = rs_layered ? inputs.color : mfx_ensure_private_tex(
                             &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
                             out_w, out_h, src.pixelFormat, rs_col_u, rs_retain);
                         id<MTLTexture> rs_dst = mfx_ensure_private_tex(
@@ -937,7 +920,7 @@ static NTSTATUS present(void *p)
                                 out_w, out_h, rs_net_fmt, rs_col_u, rs_retain);
                             if (!rs_work_prev_valid) rs_reset = 1;
                         }
-                        id<MTLTexture> rs_net_out = mfx_ensure_private_tex(
+                        id<MTLTexture> rs_net_out = rs_plane && !rs_need_conv ? rs_dst : mfx_ensure_private_tex(
                             &rs_work_out, &rs_work_ow, &rs_work_oh, &rs_work_ofmt, &rs_work_ousage,
                             out_w, out_h, rs_net_fmt, rs_col_u, rs_retain);
                         if (rs_cur && rs_dst && rs_wcur && rs_wprev && rs_net_out) {
@@ -959,14 +942,13 @@ static NTSTATUS present(void *p)
                                 }
                             }
                             int rs_learnt_ready = 0;
-                            if (!rs_layered) {
-                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, src, rs_prev, rs_motion, rs_pair_reset);
+                            if (!rs_layered && !rs_plane) {
+                                rs_learnt_ready = rs_hud_encode_learn(&rs_hud, cb_interp, fence, inputs.picture, rs_prev, inputs.motion, rs_pair_reset);
                             }
-                            id<MTLTexture> r_depth = rs_depth[rs_turn];
-                            id<MTLTexture> r_old = (!rs_reset && rs_depth_no[!rs_turn] == rs_depth_used)
-                                ? rs_depth[!rs_turn] : nil;
+                            id<MTLTexture> r_depth = inputs.depth;
+                            id<MTLTexture> r_old = rs_reset ? nil : inputs.previous_depth;
                             int made = 0;
-                            if (!rs_layered && !rs_learnt_ready) {
+                            if (!rs_layered && !rs_plane && !rs_learnt_ready) {
                                 // Advance the real-frame history while HUD learning is still in progress.
                                 rs_need_history_reset = 1;
                             } else {
@@ -974,11 +956,11 @@ static NTSTATUS present(void *p)
                                 rs_wires_valid = 0;
                                 struct redstone_picture rp = {
                                     .now = rs_wcur, .before = rs_wprev, .depth = r_depth, .depth_before = r_old,
-                                    .motion = rs_motion, .out = rs_net_out, .fence = fence,
-                                    .fov = fg_snap_fov, .reset = rs_reset, .wires = wbuf,
+                                    .motion = inputs.motion, .out = rs_net_out, .fence = fence,
+                                    .fov = inputs.fov, .reset = rs_reset, .wires = wbuf,
                                 };
                                 rp.take = redstone_take_args((uint32_t)r_depth.width, (uint32_t)r_depth.height,
-                                                             1, 1, fg_snap_near, fg_snap_far, fg_snap_depth_rev);
+                                                             1, 1, inputs.near_z, inputs.far_z, inputs.reverse_z);
                                 char make_why[256] = "";
                                 made = redstone_make(cb_interp, &rp, make_why, sizeof make_why);
                                 if (made < 0) {
@@ -990,9 +972,11 @@ static NTSTATUS present(void *p)
                                     rs_need_history_reset = 0;
                                     if (made > 0) {
                                         if (rs_layered) {
-                                            rs_hud_encode_put_layer(&rs_hud, cb_interp, fence, rs_net_out, src, rs_cur, fg_scene_cover, rs_dst, a->pq != 0);
-                                        } else {
+                                            rs_hud_encode_put_layer(&rs_hud, cb_interp, fence, rs_net_out, inputs.picture, inputs.color, inputs.coverage, rs_dst, inputs.pq);
+                                        } else if (!rs_plane) {
                                             rs_hud_encode_put_learnt(&rs_hud, cb_interp, fence, rs_net_out, src, rs_dst);
+                                        } else if (rs_need_conv) {
+                                            rs_hud_encode_copy(&rs_hud, cb_interp, fence, rs_net_out, rs_dst);
                                         }
                                     }
                                 }
@@ -1011,9 +995,9 @@ static NTSTATUS present(void *p)
                                 [ienc setRenderPipelineState:(filter == 1 && present_linear_pipeline) ? present_linear_pipeline : pipeline];
                                 [ienc setFragmentTexture:rs_dst atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                                if (a->overlay && overlay_pipeline) {
+                                if (inputs.overlay) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
-                                    [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                                    [ienc setFragmentTexture:inputs.overlay atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 }
                                 if (fps_overlay_enabled() && fps_hud_pipeline && fg_hud_saved && fg_hud_tex) {
@@ -1055,7 +1039,7 @@ static NTSTATUS present(void *p)
                                     fprintf(stderr, "hayt_metal: AMD Redstone active (m3, %lux%lu -> %lux%lu, %s, hud=%s%s)\n",
                                             (unsigned long)in_w, (unsigned long)in_h,
                                             (unsigned long)out_w, (unsigned long)out_h, redstone_way(),
-                                            rs_layered ? "layer" : "learnt",
+                                            rs_layered ? "layer" : rs_plane ? "plane" : "learnt",
                                             a->pq ? ", HDR10" : ", SDR");
                                 });
                                 fg_paced_real = bail_hold ? 0 : 1;
@@ -1065,18 +1049,12 @@ static NTSTATUS present(void *p)
                                 commit_timed(cb_interp);
                             }
                             if (made >= 0) {
-                                rs_depth_used = rs_depth_no[rs_turn];
                                 rs_history_advanced = 1;
                                 fg_need_reset = 0;
-                                rs_prev_layered = (int)rs_layered;
-                                id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
+                                fg_input_rotate(&inputs, rs_mode);
                                 u64 tmp_u;
-                                tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
-                                tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
-                                tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
-                                tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
                                 if (rs_need_conv) {
-                                    tmp_t = rs_work_prev; rs_work_prev = rs_work_cur; rs_work_cur = tmp_t;
+                                    id<MTLTexture> tmp_t = rs_work_prev; rs_work_prev = rs_work_cur; rs_work_cur = tmp_t;
                                     tmp_u = rs_work_pw; rs_work_pw = rs_work_cw; rs_work_cw = tmp_u;
                                     tmp_u = rs_work_ph; rs_work_ph = rs_work_ch; rs_work_ch = tmp_u;
                                     tmp_u = rs_work_pfmt; rs_work_pfmt = rs_work_cfmt; rs_work_cfmt = tmp_u;
@@ -1091,22 +1069,22 @@ static NTSTATUS present(void *p)
                     }
                 }
             }
-            if (!rs_handled && mfx_fg_enabled && mfx_fg_ok && has_snap && src && pipeline && fg_depth_r32f && fg_motion_snap) {
+            if (!rs_handled && mfx_fg_enabled && mfx_fg_ok && !inputs.linear_depth && inputs.depth && inputs.motion && pipeline) {
 #if HAYT_HAVE_MFX_FG
                 if (@available(macOS 26.0, *)) {
-                    NSUInteger in_w = snap_w, in_h = snap_h;
+                    NSUInteger in_w = inputs.depth.width, in_h = inputs.depth.height;
                     NSUInteger out_w = src.width, out_h = src.height;
                     BOOL mfx_split = split;
                     id<MTLFXFrameInterpolator> fg = mfx_get_frame_interpolator(
-                        src.pixelFormat, MTLPixelFormatR32Float, fg_motion_snap.pixelFormat,
+                        src.pixelFormat, MTLPixelFormatR32Float, inputs.motion.pixelFormat,
                         mfx_split ? src.pixelFormat : MTLPixelFormatInvalid, src.pixelFormat,
                         in_w, in_h, out_w, out_h);
                     if (fg) fg_ui_color_extra_usage |= fg.colorTextureUsage;
                     // The native interpolator remains available if projection cannot encode.
                     if (mfx_split && (!fg || (src.usage & fg.uiTextureUsage) != fg.uiTextureUsage
                                       || (fg_curr_color.usage & fg.colorTextureUsage) != fg.colorTextureUsage
-                                      || (fg_depth_r32f.usage & fg.depthTextureUsage) != fg.depthTextureUsage
-                                      || (fg_motion_snap.usage & fg.motionTextureUsage) != fg.motionTextureUsage)) {
+                                      || (inputs.depth.usage & fg.depthTextureUsage) != fg.depthTextureUsage
+                                      || (inputs.motion.usage & fg.motionTextureUsage) != fg.motionTextureUsage)) {
                         static dispatch_once_t m3_split_fb_once;
                         dispatch_once(&m3_split_fb_once, ^{
                             fprintf(stderr, "hayt_metal: FG UI split fallback (m3): fg=%d src_u=0x%lx/0x%lx cur_u=0x%lx/0x%lx\n",
@@ -1116,17 +1094,17 @@ static NTSTATUS present(void *p)
                         BOOL keep_proj_split = fg_project_enabled && !fg_project_failed && fg_split_refusals < 8 && fg
                             && fg_project_color_format(src.pixelFormat)
                             && (fg_curr_color.usage & fg.colorTextureUsage) == fg.colorTextureUsage
-                            && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
-                            && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage;
+                            && (inputs.depth.usage & fg.depthTextureUsage) == fg.depthTextureUsage
+                            && (inputs.motion.usage & fg.motionTextureUsage) == fg.motionTextureUsage;
                         mfx_split = NO;
                         if (!keep_proj_split) split = NO;
                         fg = mfx_get_frame_interpolator(src.pixelFormat, MTLPixelFormatR32Float,
-                            fg_motion_snap.pixelFormat, MTLPixelFormatInvalid, src.pixelFormat, in_w, in_h, out_w, out_h);
+                            inputs.motion.pixelFormat, MTLPixelFormatInvalid, src.pixelFormat, in_w, in_h, out_w, out_h);
                         if (fg) fg_ui_color_extra_usage |= fg.colorTextureUsage;
                     }
                     if (fg
-                        && (fg_depth_r32f.usage & fg.depthTextureUsage) == fg.depthTextureUsage
-                        && (fg_motion_snap.usage & fg.motionTextureUsage) == fg.motionTextureUsage) {
+                        && (inputs.depth.usage & fg.depthTextureUsage) == fg.depthTextureUsage
+                        && (inputs.motion.usage & fg.motionTextureUsage) == fg.motionTextureUsage) {
                         MTLTextureUsage col_u = MTLTextureUsageShaderRead | fg.colorTextureUsage;
                         MTLTextureUsage out_u = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget | fg.outputTextureUsage;
                         // A separate overlay plane already gives us the uncomposited scene.
@@ -1134,7 +1112,7 @@ static NTSTATUS present(void *p)
                         // the comparison texture leaves all scene pixels eligible for
                         // projection. The overlay is drawn once on each drawable below.
                         BOOL fmt_ok = fg_project_color_format(src.pixelFormat);
-                        BOOL separate = fg_project_enabled && !fg_project_failed && a->overlay && overlay_pipeline
+                        BOOL separate = fg_project_enabled && !fg_project_failed && inputs.separate_overlay
                             && fg_project_size(in_w, in_h, out_w, out_h)
                             && fmt_ok && fg_project_match(src, src.pixelFormat, out_w, out_h, MTLTextureUsageShaderRead);
                         BOOL project = fg_project_enabled && !fg_project_failed && fmt_ok
@@ -1142,15 +1120,11 @@ static NTSTATUS present(void *p)
                                  && fg_project_match(src, src.pixelFormat, out_w, out_h, MTLTextureUsageShaderRead))
                                 || separate);
                         if (project) out_u |= MTLTextureUsageShaderWrite;
-                        BOOL cut = project && (fg_snap_reset || fg_snap_dt > 0.180f
+                        BOOL cut = project && (inputs.reset || inputs.dt > 0.180f
                             || (fg_prev_time_ns && now_ns() - fg_prev_time_ns > 180000000ull));
-                        int prev_matches = atomic_load_explicit(&fg_prev_ready, memory_order_acquire)
-                            && fg_prev_split == split && !cut
-                            && fg_prev_color != nil
-                            && fg_prev_w == (u64)out_w && fg_prev_h == (u64)out_h
-                            && fg_prev_fmt == (u64)src.pixelFormat
-                            && (fg_prev_usage & (u64)col_u) == (u64)col_u;
-                        fg_prev_split = split;
+                        enum fg_scene_mode mfx_mode = fg_input_scene_mode(&inputs, split);
+                        id<MTLTexture> previous = fg_input_previous(&inputs, mfx_mode);
+                        int prev_matches = previous && !cut && (previous.usage & col_u) == col_u;
                         if (!prev_matches || !drawable_interp) {
                             fg_project_ready = fg_was_projected = NO;
                             id<MTLTexture> seed = mfx_ensure_private_tex(
@@ -1158,6 +1132,7 @@ static NTSTATUS present(void *p)
                                 out_w, out_h, src.pixelFormat, col_u, nil);
                             if (seed) {
                                 fg_seed_dst = seed;
+                                seed_mode = mfx_mode;
                                 fg_seeded_this_frame = 1;
                                 atomic_store_explicit(&fg_prev_ready, 1, memory_order_release);
                                 fg_need_reset = 1;
@@ -1187,12 +1162,13 @@ static NTSTATUS present(void *p)
                                 // Severe frame hitch: skip interpolation across a discontinuous
                                 // gap, re-seed history from this frame, and present immediately.
                                 fg_seed_dst = fg_prev_color;
+                                seed_mode = mfx_mode;
                                 fg_seeded_this_frame = 1;
                                 fg_need_reset = 1;
                                 drawable_interp = nil;
                             } else {
                             NSMutableArray *fg_retain = [NSMutableArray new];
-                            id<MTLTexture> cur_c = mfx_ensure_private_tex(
+                            id<MTLTexture> cur_c = split ? inputs.color : mfx_ensure_private_tex(
                                 &fg_curr_color, &fg_curr_w, &fg_curr_h, &fg_curr_fmt, &fg_curr_usage,
                                 out_w, out_h, src.pixelFormat, col_u, fg_retain);
                             id<MTLTexture> out_c = mfx_ensure_private_tex(
@@ -1202,7 +1178,7 @@ static NTSTATUS present(void *p)
                                 residency_commit_dirty(NULL);
 
                                 int clean = fg_clean();
-                                float dt = (clean && fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
+                                float dt = (clean && inputs.dt > 0.0f && isfinite(inputs.dt)) ? inputs.dt : (float)elapsed_s;
                                 if (dt < 0.004f) dt = 0.004f;
                                 if (dt > 0.25f) dt = 0.25f;
                                 double half_dt = fg_ema_dt * 0.35;
@@ -1211,11 +1187,11 @@ static NTSTATUS present(void *p)
 
                                 // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
                                 // pixel units and internally scales to outputWidth x outputHeight.
-                                float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
-                                float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
-                                float near_p = (clean && isfinite(fg_snap_near) && fg_snap_near > 0.0f) ? fg_snap_near : 0.1f;
-                                float far_p = (clean && isfinite(fg_snap_far) && fg_snap_far > near_p) ? fg_snap_far : 1000.0f;
-                                float fov_d = (clean && isfinite(fg_snap_fov) && fg_snap_fov > 0.0f && fg_snap_fov < 180.0f) ? fg_snap_fov : 60.0f;
+                                float mv_sx = inputs.motion_x;
+                                float mv_sy = inputs.motion_y;
+                                float near_p = (clean && isfinite(inputs.near_z) && inputs.near_z > 0.0f) ? inputs.near_z : 0.1f;
+                                float far_p = (clean && isfinite(inputs.far_z) && inputs.far_z > near_p) ? inputs.far_z : 1000.0f;
+                                float fov_d = (clean && isfinite(inputs.fov) && inputs.fov > 0.0f && inputs.fov < 180.0f) ? inputs.fov : 60.0f;
 
                                 id<MTLCommandBuffer> cb_interp = [queue commandBuffer];
                                 mtl4_sync_to_m3(cb_interp);
@@ -1229,7 +1205,7 @@ static NTSTATUS present(void *p)
                                     [fg_blit updateFence:fence];
                                     [fg_blit endEncoding];
                                 }
-                                BOOL reset_fg = fg_need_reset || fg_snap_reset;
+                                BOOL reset_fg = fg_need_reset || inputs.reset;
                                 BOOL risky = project && (reset_fg || atomic_load(&fg_motion_hold));
                                 if (project) {
                                     static int last_risk = -1;
@@ -1241,9 +1217,9 @@ static NTSTATUS present(void *p)
                                     }
                                     last_risk = risky;
                                 }
-                                BOOL projected = project && !risky && fg_project_encode(cb_interp, fence, cur_c, fg_prev_color,
-                                    src, out_c, fg_depth_r32f, fg_motion_snap, mv_sx, mv_sy, fov_d,
-                                    fg_snap_depth_rev != 0, reset_fg);
+                                BOOL projected = project && !risky && fg_project_encode(cb_interp, fence, cur_c, previous,
+                                    src, out_c, inputs.depth, inputs.motion, mv_sx, mv_sy, fov_d,
+                                    inputs.reverse_z != 0, reset_fg);
                                 BOOL repeated = !projected && split && !mfx_split;
                                 fg_split_refused(split && !mfx_split && !reset_fg && !risky, projected);
                                 if (repeated) {
@@ -1252,9 +1228,9 @@ static NTSTATUS present(void *p)
                                 } else if (!projected) {
                                     fg_project_ready = NO;
                                     fg.colorTexture = cur_c;
-                                    fg.prevColorTexture = fg_prev_color;
-                                    fg.depthTexture = fg_depth_r32f;
-                                    fg.motionTexture = fg_motion_snap;
+                                    fg.prevColorTexture = previous;
+                                    fg.depthTexture = inputs.depth;
+                                    fg.motionTexture = inputs.motion;
                                     // The cache keys on UI format. Unsplit entries never bind UI.
                                     if (mfx_split) {
                                         fg.uiTexture = src;
@@ -1273,7 +1249,7 @@ static NTSTATUS present(void *p)
                                     fg.fieldOfView = fov_d;
                                     fg.aspectRatio = (float)out_w / (float)out_h;
                                     fg.shouldResetHistory = reset_fg || fg_was_projected;
-                                    fg.depthReversed = fg_snap_depth_rev ? YES : NO;
+                                    fg.depthReversed = inputs.reverse_z ? YES : NO;
                                     fg.fence = fence;
                                     [fg encodeToCommandBuffer:cb_interp];
                                     fg.colorTexture = nil;
@@ -1348,9 +1324,9 @@ static NTSTATUS present(void *p)
                                     uint32_t linear = filter == 1;
                                     [ienc setRenderPipelineState:edge ? edge_pso : guard_pso];
                                     if (edge) {
-                                        float params[4] = {mv_sx, mv_sy, fg_snap_depth_rev, 0};
-                                        [ienc setFragmentTexture:fg_motion_snap atIndex:3];
-                                        [ienc setFragmentTexture:fg_depth_r32f atIndex:4];
+                                        float params[4] = {mv_sx, mv_sy, inputs.reverse_z, 0};
+                                        [ienc setFragmentTexture:inputs.motion atIndex:3];
+                                        [ienc setFragmentTexture:inputs.depth atIndex:4];
                                         if (split) [ienc setFragmentTexture:src atIndex:5];
                                         [ienc setFragmentBytes:params length:sizeof(params) atIndex:1];
                                         static dispatch_once_t notice;
@@ -1368,9 +1344,9 @@ static NTSTATUS present(void *p)
                                 }
                                 [ienc setFragmentTexture:iscaled ?: out_c atIndex:0];
                                 [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
-                                if (a->overlay && overlay_pipeline) {
+                                if (inputs.overlay) {
                                     [ienc setRenderPipelineState:overlay_pipeline];
-                                    [ienc setFragmentTexture:OBJ(a->overlay) atIndex:0];
+                                    [ienc setFragmentTexture:inputs.overlay atIndex:0];
                                     [ienc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
                                 }
                                 // The frame-rate overlay as the last real frame had it (its samples are the real frames').
@@ -1426,12 +1402,7 @@ static NTSTATUS present(void *p)
                                 // Swap fg_prev_color <-> fg_curr_color for O(1) history handoff
                                 // and keep the original composite for the paced real frame.
                                 present_src = split ? src : cur_c;
-                                id<MTLTexture> tmp_t = fg_prev_color; fg_prev_color = fg_curr_color; fg_curr_color = tmp_t;
-                                u64 tmp_u;
-                                tmp_u = fg_prev_w; fg_prev_w = fg_curr_w; fg_curr_w = tmp_u;
-                                tmp_u = fg_prev_h; fg_prev_h = fg_curr_h; fg_curr_h = tmp_u;
-                                tmp_u = fg_prev_fmt; fg_prev_fmt = fg_curr_fmt; fg_curr_fmt = tmp_u;
-                                tmp_u = fg_prev_usage; fg_prev_usage = fg_curr_usage; fg_curr_usage = tmp_u;
+                                fg_input_rotate(&inputs, mfx_mode);
 
                                 if (bail_hold) {
                                     fg_paced_real = 0;
@@ -1457,7 +1428,6 @@ static NTSTATUS present(void *p)
                     drawable_interp = nil;
                 }
 #else
-                (void)snap_w; (void)snap_h;
                 drawable_interp = nil;
 #endif
             } else if (!rs_handled) {
@@ -1484,13 +1454,15 @@ static NTSTATUS present(void *p)
             residency_commit_dirty(NULL);
             id<MTLBlitCommandEncoder> sblit = [commands blitCommandEncoder];
             [sblit waitForFence:fence];
-            [sblit copyFromTexture:(split ? fg_curr_color : present_src) sourceSlice:0 sourceLevel:0
+            id<MTLTexture> seed_src = fg_input_color(&inputs, seed_mode);
+            [sblit copyFromTexture:seed_src sourceSlice:0 sourceLevel:0
                       sourceOrigin:MTLOriginMake(0, 0, 0)
                         sourceSize:MTLSizeMake(present_src.width, present_src.height, 1)
                          toTexture:fg_seed_dst destinationSlice:0 destinationLevel:0
                  destinationOrigin:MTLOriginMake(0, 0, 0)];
             [sblit updateFence:fence];
             [sblit endEncoding];
+            fg_input_advance(&inputs, seed_mode);
         }
         id<MTLTexture> plane = pipeline ? present_src : nil;
         id<MTLTexture> scaled = (filter == 2 && plane) ? fx_prepare(plane, target.pixelFormat, viewport.width, viewport.height) : nil;

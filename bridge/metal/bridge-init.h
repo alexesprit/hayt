@@ -683,6 +683,8 @@ static id<MTLTexture> fg_interp_out;
 static u64 fg_out_w, fg_out_h, fg_out_fmt, fg_out_usage;
 static NSUInteger fg_snap_w, fg_snap_h;
 static float fg_snap_mv_sx = 1.0f, fg_snap_mv_sy = 1.0f;
+static float fg_snap_jitter_x, fg_snap_jitter_y;
+static BOOL fg_snap_jitter_known, fg_snap_dejittered, fg_snap_redstone;
 static float fg_snap_near = 0.1f, fg_snap_far = 1000.0f, fg_snap_fov = 60.0f, fg_snap_dt = 0.0f;
 static int fg_snap_depth_rev = 1;
 static int fg_snap_reset = 0;
@@ -691,7 +693,7 @@ static int fg_snap_reset = 0;
 static RsHudState rs_hud;
 static id<MTLTexture> rs_depth[2];
 static u64 rs_depth_w[2], rs_depth_h[2], rs_depth_fmt[2], rs_depth_usage[2];
-static u64 rs_depth_no[2], rs_depth_count, rs_depth_used;
+static u64 rs_depth_no[2], rs_depth_count;
 static int rs_turn;
 static id<MTLTexture> rs_motion;
 static u64 rs_motion_w, rs_motion_h, rs_motion_fmt, rs_motion_usage;
@@ -713,33 +715,21 @@ static u64 rs_work_cw, rs_work_ch, rs_work_cfmt, rs_work_cusage;
 static u64 rs_work_pw, rs_work_ph, rs_work_pfmt, rs_work_pusage;
 static u64 rs_work_ow, rs_work_oh, rs_work_ofmt, rs_work_ousage;
 static int rs_work_prev_valid;
-static int rs_prev_layered = -1;
 static int rs_need_history_reset = 1;
 // Shared fg-scene.h state (used by both Metal 3 and Metal 4 presenters).
 static id<MTLTexture> fg_scene_cover;
 static u64 fg_scene_cw, fg_scene_ch, fg_scene_cfmt, fg_scene_cusage;
-static const void *fg_scene_target;
+static id<MTLTexture> fg_scene_target;
 static id<MTLTexture> fg_scene_layer;
-static BOOL fg_scene_taken, fg_scene_shown;
+static BOOL fg_scene_taken, fg_scene_shown, fg_scene_ambiguous_layer;
 static struct { NSUInteger w, h; MTLPixelFormat format; BOOL pq; } fg_scene_out;
 static id<MTLComputePipelineState> fg_scene_pso;
 static BOOL fg_scene_failed;
-static void rs_fg_scene_next(id<MTLTexture> src, BOOL pq)
-{
-    fg_scene_target = NULL;
-    fg_scene_layer = nil;
-    fg_scene_taken = fg_scene_shown = NO;
-    if (!src) return;
-    fg_scene_out.w = src.width;
-    fg_scene_out.h = src.height;
-    fg_scene_out.format = src.pixelFormat;
-    fg_scene_out.pq = pq && (src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm);
-}
 // With UI split on, fg_curr_color is filled just before a final UI draw.
 // Keep the target alive until present verifies that it really was displayed.
 static id<MTLTexture> fg_composite_target;
 static MTLTextureUsage fg_ui_color_extra_usage;
-static BOOL fg_prev_split, fg_was_projected;
+static BOOL fg_was_projected;
 // Start on MetalFX and require six quiet snapshots before returning to
 // projection. Both paths keep the scene colour pair up to date.
 static _Atomic unsigned fg_motion_hold = 6;
@@ -756,7 +746,7 @@ static void fg_motion_result(BOOL fast)
 static void fg_drop_projection(void)
 {
     fg_composite_target = nil;
-    fg_project_ready = fg_prev_split = fg_was_projected = NO;
+    fg_project_ready = fg_was_projected = NO;
 }
 static u64 fg_prev_time_ns;
 static double fg_ema_dt = 1.0 / 30.0;

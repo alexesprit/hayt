@@ -1,10 +1,6 @@
-// Frame generation from the scene without its HUD, in HDR10 on the Metal 4 presenter with HAYT_METALFX_FG_SETTLE=1 (Apple
-// family 10; measured on M5 Pro only). The title draws the scene in nits (RG11B10Float), its HUD into a cleared RGBA8
-// layer, the layer over the scene in one draw, and the sum as PQ into the picture presented. With the HUD in the two
-// pictures a made frame takes HUD pixels along with the scene's motion: second icons, pieces of text. So the scene is
-// taken just before the layer goes over it, with the layer's alpha (its coverage), and wmSettle puts the HUD on top.
-// HAYT_METALFX_FG_SCENE=0 goes without it: the HUD's place is learnt then (wmHudSeen). The passes are known by their
-// order, formats and sizes in each frame; without them it is the same.
+// The observed HDR10 path draws the scene in nits, draws HUD into cleared RGBA8,
+// blends it over the scene, and encodes the result as PQ. Capture just before the
+// blend. This pass signature was observed on Apple family 10 (M5 Pro only).
 #pragma once
 
 static NSString *const FG_SCENE_SOURCE =
@@ -21,6 +17,7 @@ static NSString *const FG_SCENE_SOURCE =
 
 static BOOL fg_scene_on(void)
 {
+    if (fg_scene_failed || !fg_scene_out.pq || !fg_inputs_requested()) return NO;
     static int on = -1;
     if (on < 0) {
 #ifdef HAYT_BRIDGE_CONFIG_VERSION
@@ -33,10 +30,11 @@ static BOOL fg_scene_on(void)
             on = !e || strcmp(e, "0") != 0;
         }
     }
-    BOOL want_scene = mfx_redstone_enabled
-        ? YES
-        : (mfx_fg_enabled && fg_project_enabled && !fg_project_failed && fg_settle_mode() == 1 && fg_settle_pso != nil);
-    if (!on || fg_scene_failed || !fg_scene_out.pq || !want_scene) return NO;
+    return on;
+}
+
+static BOOL fg_scene_pipeline(void)
+{
     if (!fg_scene_pso) {
         NSError *e = nil;
         id<MTLFunction> f = [[device newLibraryWithSource:FG_SCENE_SOURCE options:nil error:&e] newFunctionWithName:@"wmScene"];
@@ -55,32 +53,51 @@ static BOOL fg_scene_one_draw(const u64 *w, u64 at, u64 count)
     unsigned draws = 0;
     while (at < count) {
         u64 op = w[at] & 0xffff, size = (w[at] >> 16) & 0xffff;
-        if (!size || size > count - at || op == K_PASS) return NO;
-        if (op == K_END_PASS) return draws == 1;
-        draws += op == K_DRAW || op == K_DRAW_INDEXED;
+        if (!size || size > count - at) return NO;
+        switch (op) {
+        case K_END_PASS: return size == 1 && draws == 1;
+        case K_DRAW: case K_DRAW_INDEXED: if (++draws > 1) return NO; break;
+        case K_RENDER_PIPELINE: case K_RASTER: case K_VIEWPORTS: case K_SCISSORS:
+        case K_ARGS: case K_VERTEX_BUFFERS: case K_BLEND_COLOR: case K_STENCIL_REF: break;
+        default: return NO;
+        }
         at += size;
     }
     return NO;
+}
+
+static BOOL fg_scene_before_blend(const u64 *o, const u64 *w, u64 at, u64 count)
+{
+    if (!fg_scene_layer || !o[0] || o[1] || o[2] || o[40] || o[44] || o[50] > 1 || o[51] > 1) return NO;
+    id<MTLTexture> t = OBJ(o[0]);
+    if (!fg_same_picture(t, fg_scene_target) || !(t.usage & MTLTextureUsageShaderRead)) return NO;
+    for (int i = 1; i < 8; ++i) if (o[5 * i]) return NO;
+    return fg_scene_one_draw(w, at, count);
 }
 
 // Each render pass in order, before it is encoded; `o` its words, its commands from `at`. YES: the layer goes over the
 // scene in it, so the scene and the layer are to be taken now. Under submit_lock.
 static BOOL fg_scene_pass(const u64 *o, const u64 *w, u64 at, u64 count)
 {
-    __unsafe_unretained id<MTLTexture> t = o[0] ? OBJ(o[0]) : nil;
-    if (!t || t.width != fg_scene_out.w || t.height != fg_scene_out.h || !fg_scene_on()) return NO;
-    const void *base = (__bridge const void *)(t.parentTexture ?: t);
+    if (!o[0] || !fg_scene_on()) return NO;
+    __unsafe_unretained id<MTLTexture> t = OBJ(o[0]);
+    if (t.width != fg_scene_out.w || t.height != fg_scene_out.h) return NO;
     MTLPixelFormat f = t.pixelFormat;
-    BOOL loaded = !(o[2] & 0xffff), cleared = (o[2] & 0xff) == 1;
     if (f == MTLPixelFormatRG11B10Float) {
-        if (fg_scene_layer && base == fg_scene_target && loaded && !o[1]
-            && (t.usage & MTLTextureUsageShaderRead) && (fg_scene_layer.usage & MTLTextureUsageShaderRead)
-            && fg_scene_one_draw(w, at, count)) return YES;
-        fg_scene_target = base;
+        if (fg_scene_before_blend(o, w, at, count)) return fg_scene_pipeline();
+        fg_scene_target = !o[1] && !(o[2] >> 8) ? t : nil;
         fg_scene_layer = nil;
-        fg_scene_taken = fg_scene_shown = NO;
+        fg_scene_taken = fg_scene_shown = fg_scene_ambiguous_layer = NO;
     } else if (f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatRGBA8Unorm_sRGB) {
-        if (cleared && fg_scene_target && !fg_scene_taken) fg_scene_layer = t;
+        if (!o[1] && o[2] == 1 && !(o[4] >> 32) && fg_scene_target && !fg_scene_taken && !fg_scene_ambiguous_layer
+            && t.sampleCount == 1 && (t.usage & MTLTextureUsageShaderRead)) {
+            if (fg_scene_layer && !fg_same_picture(fg_scene_layer, t)) {
+                fg_scene_layer = nil;
+                fg_scene_ambiguous_layer = YES;
+            } else {
+                fg_scene_layer = t;
+            }
+        }
     } else if (f == fg_scene_out.format && fg_scene_taken && fg_composite_check(o, w, at, count, NULL)) {
         // The sum goes into a picture to present, and nothing after it writes there in this submission.
         fg_composite_target = t;
@@ -99,16 +116,4 @@ static BOOL fg_shadow_checks(void)
                           mode == 1 ? "HDR10 frames" : "all frames");
     }
     return mode == 2 || (mode == 1 && fg_scene_out.pq);
-}
-
-static void fg_scene_next(id<MTLTexture> src, BOOL pq)
-{
-    fg_scene_target = NULL;
-    fg_scene_layer = nil;
-    fg_scene_taken = fg_scene_shown = NO;
-    if (!src) return;
-    fg_scene_out.w = src.width;
-    fg_scene_out.h = src.height;
-    fg_scene_out.format = src.pixelFormat;
-    fg_scene_out.pq = pq && (src.pixelFormat == MTLPixelFormatRGB10A2Unorm || src.pixelFormat == MTLPixelFormatBGR10A2Unorm);
 }

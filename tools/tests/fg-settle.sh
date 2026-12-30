@@ -641,7 +641,7 @@ int main(void)
             size_t used = 0;
             if (part < 2) {
                 assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[part + 1], pic[part], ui[part], made, depth[part + 1], motion[part + 1], 1.0f, 1.0f,
-                                              60.0f, YES, !part, [NSMutableArray new], 0, YES, NO, NO));
+                                              60.0f, YES, !part, [NSMutableArray new], 0, YES, NO, nil));
             } else {
                 id<MTL4ComputeCommandEncoder> ce = [cb computeCommandEncoder];
                 [ce copyFromBuffer:fg_project_map sourceOffset:0 toBuffer:map destinationOffset:0 size:W * H * 4];
@@ -694,7 +694,7 @@ int main(void)
         [al reset];
         [cb beginCommandBufferWithAllocator:al];
         size_t used = 0;
-        assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[0], pic[2], ui[1], made, depth[0], motion[0], 1.0f, 1.0f, 60.0f, YES, NO, [NSMutableArray new], 0, YES, NO, NO));
+        assert(fg_project_encode_mtl4(cb, at, numbers, &used, pic[0], pic[2], ui[1], made, depth[0], motion[0], 1.0f, 1.0f, 60.0f, YES, NO, [NSMutableArray new], 0, YES, NO, nil));
         [cb endCommandBuffer];
         go(q, cb, done);
         const float cut = cut_seen(q, al, cb, done);
