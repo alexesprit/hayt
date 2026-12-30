@@ -32,10 +32,13 @@ struct tt_class {
     unsigned observed[TT_ARMS];
 };
 
+struct tt_research;
+
 struct tt_db {
     struct tt_class classes[TT_SLOTS];
     uint64_t step, serial, next_probe_ns, hits, misses, evictions, discoveries, probes, expired;
     uint64_t changes, regressions, refused, save_count, loaded, ineligible;
+    struct tt_research *research;
     uint32_t random;
     int changed, suspended;
 };
@@ -69,9 +72,25 @@ static inline int tt_key_valid(const struct tt_key *key)
         && key->indirect <= 64 && !key->reserved;
 }
 
-static inline struct tt_class *tt_lookup(struct tt_db *db, const struct tt_key *key, int create)
+static inline unsigned tt_best(const struct tt_class *c)
 {
-    unsigned set = (unsigned)(tt_hash(key, sizeof(*key)) >> 56) % (TT_SLOTS / TT_WAYS);
+    unsigned best = c->key.baseline;
+    if (c->evidence < TT_MIN_ROUNDS) return best;
+    for (unsigned i = 0; i < TT_ARMS; i++) {
+        if (!(c->key.arms & (1u << i)) || i == c->key.baseline || i == c->control) continue;
+        const struct tt_arm_stats *s = &c->arm[i];
+        double margin = 2.5 * sqrt(s->paired_m2 / ((double)c->evidence * (c->evidence - 1)));
+        if (s->gain_us > 2 && s->paired_mean + margin < log(0.95)
+            && (best == c->key.baseline || s->paired_mean < c->arm[best].paired_mean - 0.02)) best = i;
+    }
+    return best;
+}
+
+#include "tile-tune-telemetry.h"
+
+static inline struct tt_class *tt_lookup_hashed(struct tt_db *db, const struct tt_key *key, uint64_t hash, int create)
+{
+    unsigned set = (unsigned)(hash >> 56) % (TT_SLOTS / TT_WAYS);
     struct tt_class *victim = NULL;
     for (unsigned i = set * TT_WAYS; i < (set + 1) * TT_WAYS; i++) {
         struct tt_class *c = &db->classes[i];
@@ -83,10 +102,26 @@ static inline struct tt_class *tt_lookup(struct tt_db *db, const struct tt_key *
             || (c->settled == victim->settled && c->last_use < victim->last_use)))) victim = c;
     }
     if (!create || !victim) return NULL;
+    if (db->research) tt_research_replace(db->research, victim, (unsigned)(victim - db->classes));
     if (victim->key.pipelines) db->evictions++;
     *victim = (struct tt_class){.key = *key, .preferred = key->baseline, .next_visit = 12, .control = TT_ARMS};
     db->discoveries++;
     return victim;
+}
+
+static inline struct tt_class *tt_lookup(struct tt_db *db, const struct tt_key *key, int create)
+{
+    return tt_lookup_hashed(db, key, tt_hash(key, sizeof(*key)), create);
+}
+
+static inline void tt_research_choice(struct tt_interval *interval, const struct tt_class *c, int probe)
+{
+    if (!interval) return;
+    if (probe) interval->probes++;
+    else if (c->preferred != c->key.baseline) {
+        interval->applied++;
+        interval->applied_gain_us += c->arm[c->preferred].gain_us;
+    }
 }
 
 static inline uint32_t tt_random(struct tt_db *db)
@@ -109,25 +144,37 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
 {
     struct tt_choice choice = {.side = key->baseline, .preferred = key->baseline};
     if (mode == TT_OFF || db->suspended || !tt_key_valid(key)) return choice;
-    struct tt_class *c = tt_lookup(db, key, 0);
+    uint64_t hash = tt_hash(key, sizeof(*key));
+    struct tt_research *research = db->research;
+    if (research) tt_research_key(research, hash);
+    struct tt_class *c = tt_lookup_hashed(db, key, hash, 0);
     if (c) db->hits++;
     else {
         db->misses++;
-        if (mode == TT_LEARN) c = tt_lookup(db, key, 1);
+        if (mode == TT_LEARN) c = tt_lookup_hashed(db, key, hash, 1);
     }
-    if (!c) return choice;
+    if (!c) {
+        if (research) research->denied++;
+        return choice;
+    }
+    struct tt_interval *interval = research ? &research->slots[c - db->classes] : NULL;
+    if (interval) interval->visits++;
     choice.side = choice.preferred = c->preferred;
-    if (mode != TT_LEARN) return choice;
+    if (mode != TT_LEARN) { tt_research_choice(interval, c, 0); return choice; }
     c->last_use = ++db->step;
     c->visits++;
     if ((c->ticket || c->remaining) && now - c->started_ns > UINT64_C(3000000000)) {
         if (c->ticket) c->arm[c->pending_arm].rejected++;
         db->expired++;
+        if (research) research->expired++;
         c->ticket = 0;
         tt_retry(c, 0);
         db->changed = 1;
     }
-    if (!can_probe || c->ticket || c->visits < c->next_visit || now < db->next_probe_ns) return choice;
+    if (!can_probe || c->ticket || c->visits < c->next_visit || now < db->next_probe_ns) {
+        tt_research_choice(interval, c, 0);
+        return choice;
+    }
     if (!c->remaining) {
         c->remaining = c->key.arms;
         c->started_ns = now;
@@ -144,21 +191,8 @@ static inline struct tt_choice tt_choose(struct tt_db *db, enum tt_mode mode, co
     db->probes++;
     choice.side = arm;
     choice.ticket = c->ticket;
+    tt_research_choice(interval, c, 1);
     return choice;
-}
-
-static inline unsigned tt_best(const struct tt_class *c)
-{
-    unsigned best = c->key.baseline;
-    if (c->evidence < TT_MIN_ROUNDS) return best;
-    for (unsigned i = 0; i < TT_ARMS; i++) {
-        if (!(c->key.arms & (1u << i)) || i == c->key.baseline || i == c->control) continue;
-        const struct tt_arm_stats *s = &c->arm[i];
-        double margin = 2.5 * sqrt(s->paired_m2 / ((double)c->evidence * (c->evidence - 1)));
-        if (s->gain_us > 2 && s->paired_mean + margin < log(0.95)
-            && (best == c->key.baseline || s->paired_mean < c->arm[best].paired_mean - 0.02)) best = i;
-    }
-    return best;
 }
 
 static inline int tt_baseline_confident(const struct tt_class *c)
@@ -194,6 +228,7 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     if (!isfinite(us) || us < 1 || us > 50000 || observed == TT_DRIVER || observed >= TT_ARMS
         || (arm != TT_DRIVER && arm != observed) || now - c->started_ns > UINT64_C(3000000000)) {
         s->rejected++;
+        if (db->research) db->research->invalid++;
         db->refused++;
         tt_retry(c, 16);
         return TT_UNCHANGED;
@@ -209,6 +244,7 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     if (baseline_us < 8) {
         // A few microseconds of synchronization can dominate these passes.
         c->cheap_rounds++;
+        if (db->research) db->research->cheap++;
         tt_retry(c, 512);
         return TT_UNCHANGED;
     }
@@ -225,6 +261,7 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
         double control_us = c->round_us[control];
         if (control_us > 1.25 * baseline_us || baseline_us > 1.25 * control_us) {
             c->discarded_rounds++;
+            if (db->research) db->research->discarded++;
             db->refused++;
             tt_retry(c, 8);
             return TT_UNCHANGED;
@@ -237,6 +274,7 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
         if (ratio < 0.125 || ratio > 8) {
             db->refused++;
             c->discarded_rounds++;
+            if (db->research) db->research->discarded++;
             tt_retry(c, 32);
             return TT_UNCHANGED;
         }
@@ -244,6 +282,7 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     if (c->baseline_observed && (c->baseline_observed != baseline_observed || c->control != control)) {
         int changed = c->preferred != c->key.baseline;
         tt_clear_evidence(c);
+        if (db->research) db->research->reset_rounds++;
         c->baseline_observed = baseline_observed;
         c->control = control;
         tt_retry(c, 4);
@@ -258,6 +297,7 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
         c->regressions++;
         db->regressions++;
         tt_clear_evidence(c);
+        if (db->research) db->research->reset_rounds++;
         tt_retry(c, 16);
         return TT_REGRESSION;
     }
@@ -269,6 +309,7 @@ static inline enum tt_event tt_feedback(struct tt_db *db, uint64_t ticket, uint6
     }
     c->evidence++;
     c->rounds++;
+    if (db->research) db->research->accepted++;
     for (unsigned i = 0; i < TT_ARMS; i++) {
         if (!(c->key.arms & (1u << i))) continue;
         struct tt_arm_stats *a = &c->arm[i];

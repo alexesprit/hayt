@@ -15,6 +15,8 @@ static uint64_t tt_frequency;
 static unsigned tt_reported_changes;
 static int tt_save_pending;
 
+#include "tile-tune-report.h"
+
 static enum tt_mode tt_requested(void)
 {
     static enum tt_mode mode;
@@ -89,6 +91,7 @@ static void tt_open_cache(NSString *root, id<MTLDevice> gpu, int family) API_AVA
     }
     fprintf(stderr, "hayt_metal: tile tune %s loaded=%d cache=%s (candidate mask: driver/32x32/16x16/32x16)\n",
         tt_active == TT_LEARN ? "learn" : "use", loaded, tt_path.UTF8String);
+    tt_research_open();
 }
 
 static void tt_note_pipeline(id pipeline, NSData *dedup_key)
@@ -145,6 +148,7 @@ static void tt_maintenance(uint64_t now)
             (unsigned long long)tt_live.save_count, tt_feedback_ns / 1e6);
         tt_last_report = now;
         tt_reported_changes = 0;
+        if (tt_research_snapshot(now)) dispatch_async(tt_research_queue, ^{ tt_research_emit(); });
     }
     if (tt_queue && tt_live.changed && !tt_save_pending && now - tt_last_save >= UINT64_C(30000000000)) {
         tt_last_save = now;

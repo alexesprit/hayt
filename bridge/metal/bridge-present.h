@@ -686,6 +686,10 @@ static NTSTATUS present(void *p)
     atomic_store_explicit(&hud_pipes_done, a->pipes_done, memory_order_relaxed);
     @autoreleasepool {
         if (!layer) return 0;
+#if HAYT_HAVE_MTL4
+        // Count only real title present requests, before any generated frame or drawable drop.
+        if (a->texture) tt_note_real_frame();
+#endif
         res_note_present();
         static dispatch_once_t prewarm_once;
         dispatch_once(&prewarm_once, ^{ discord_rpc_start(); mfx_prewarm(); });

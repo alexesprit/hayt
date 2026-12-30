@@ -27,6 +27,39 @@ static uint64_t train(struct tt_db *db, struct tt_key key, const double us[TT_AR
     return now;
 }
 
+static void research_checks(void)
+{
+    struct tt_db *db = calloc(1, sizeof(*db));
+    struct tt_research *r = calloc(1, sizeof(*r));
+    CHECK(db && r);
+    db->research = r;
+    struct tt_key first = {0};
+    unsigned matched = 0;
+    for (unsigned i = 1; matched < TT_WAYS + 1; i++) {
+        struct tt_key key = key_for(i);
+        if ((tt_hash(&key, sizeof(key)) >> 56) % (TT_SLOTS / TT_WAYS)) continue;
+        CHECK(!tt_choose(db, TT_LEARN, &key, 0, 0).ticket);
+        if (!matched++) {
+            first = key;
+            struct tt_class *old = tt_lookup(db, &key, 0);
+            CHECK(old);
+            old->rounds = old->evidence = 3;
+        }
+    }
+    CHECK(!tt_lookup(db, &first, 0));
+    CHECK(r->resident == TT_WAYS && r->early_evictions == 1 && !r->full_evictions);
+    CHECK(r->set_evictions[0] == 1 && r->evicted_rows == 1 && r->evicted[0].interval.visits == 1);
+    CHECK(r->evicted[0].key.pipelines == first.pipelines && r->evicted[0].rounds == 3);
+    CHECK(r->eligible == TT_WAYS + 1 && fabs(tt_research_distinct(r) - (TT_WAYS + 1)) < 0.13);
+    for (unsigned i = 1000; i < 11000; i++) {
+        struct tt_key key = key_for(i);
+        tt_research_key(r, tt_hash(&key, sizeof(key)));
+    }
+    CHECK(tt_research_distinct(r) > 9300 && tt_research_distinct(r) < 10700);
+    free(r);
+    free(db);
+}
+
 static void hardware_checks(void) API_AVAILABLE(macos(26.0))
 {
     id<MTLDevice> device = MTLCreateSystemDefaultDevice();
@@ -59,6 +92,7 @@ int main(int argc, const char **argv)
 {
     @autoreleasepool {
         CHECK(argc == 2);
+        research_checks();
         struct tt_db *db = calloc(1, sizeof(*db));
         struct tt_db *resumed = calloc(1, sizeof(*resumed));
         CHECK(db && resumed);
