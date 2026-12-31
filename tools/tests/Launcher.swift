@@ -401,7 +401,7 @@ struct LauncherTests {
         for opt in proGraphics {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
-        precondition(advancedExperimental.count == 9, "expected 9 curated advanced switches, got \(advancedExperimental.count)")
+        precondition(advancedExperimental.count == 10, "expected 10 curated advanced switches, got \(advancedExperimental.count)")
         for opt in advancedExperimental {
             precondition(!opt.hint.isEmpty, "missing hint for \(opt.id)")
         }
@@ -892,6 +892,113 @@ struct LauncherTests {
         precondition(!nfSet.isNoFenceEnabled)
         precondition(nfSet.environment["HAYT_NOFENCE"] == nil, "disabled nofence must be omitted from env")
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence)")
+        // 26. Compute mesh-pull opt-in detection, companion flags, and zero-leak off state
+        let savedApple7Or8 = Settings.isApple7Or8
+        Settings.isApple7Or8 = true
+        precondition(Settings.isApple7Or8)
+        Settings.isApple7Or8 = false
+        precondition(!Settings.isApple7Or8)
+        Settings.isApple7Or8 = savedApple7Or8
+
+        var mpSet = Settings(exe: exe.path, folder: temp.path)
+        let mpKeys = [
+            "HAYT_METAL_MESH_PULL", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN",
+            "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_AHEAD", "HAYT_METAL_MESH_PULL_AB",
+            "HAYT_METAL_MESH_PULL_MB",
+        ]
+        let baseEnv = mpSet.environment
+        for k in mpKeys {
+            precondition(baseEnv[k] == nil, "mesh-pull key \(k) leaked into default environment")
+        }
+        precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
+
+        mpSet.setMeshPullTestEnabled(true)
+        precondition(mpSet.isMeshPullEnabled && mpSet.meshPullMode == "all")
+        let mpOnEnv = mpSet.environment
+        precondition(mpOnEnv["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpOnEnv["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
+        precondition(mpOnEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpOnEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+
+        // All 4 incremental step presets emit valid runtime flags (never synthetic UI tokens).
+        mpSet.selectMeshPullStep(.lowRAM)
+        let mp256Env = mpSet.environment
+        precondition(mp256Env["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mp256Env["HAYT_METAL_MESH_PULL_MORE"] == "clip,linked")
+        precondition(mp256Env["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mp256Env["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mp256Env["HAYT_METAL_MESH_PULL_MB"] == "256")
+
+        mpSet.selectMeshPullStep(.safeFull)
+        let mpSafeEnv = mpSet.environment
+        precondition(mpSafeEnv["HAYT_METAL_MESH_PULL"] == "all")
+        precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
+        precondition(mpSafeEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpSafeEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mpSafeEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
+
+        mpSet.selectMeshPullStep(.depthOnly)
+        let mpDepthEnv = mpSet.environment
+        precondition(mpDepthEnv["HAYT_METAL_MESH_PULL"] == "depth")
+        precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MORE"] == nil)
+        precondition(mpDepthEnv["HAYT_METAL_PULL_LEAN"] == "reads")
+        precondition(mpDepthEnv["HAYT_METAL_PULL_ONE_ENC"] == "1")
+        precondition(mpDepthEnv["HAYT_METAL_MESH_PULL_MB"] == nil)
+
+        mpSet.selectMeshPullStep(.full)
+        precondition(mpSet.meshPullStep == .full)
+
+        // Explicit extra overrides take precedence over companion defaults.
+        mpSet.extra["HAYT_METAL_PULL_ONE_ENC"] = "0"
+        mpSet.extra["HAYT_METAL_MESH_PULL_MB"] = "256"
+        let mpOverrideEnv = mpSet.environment
+        precondition(mpOverrideEnv["HAYT_METAL_PULL_ONE_ENC"] == "0")
+        precondition(mpOverrideEnv["HAYT_METAL_MESH_PULL_MB"] == "256")
+
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_PULL_ONE_ENC")
+        mpSet.extra.removeValue(forKey: "HAYT_METAL_MESH_PULL_MB")
+        mpSet.setMeshPullTestEnabled(false)
+        precondition(!mpSet.isMeshPullEnabled && mpSet.meshPullMode == nil)
+        let mpOffEnv = mpSet.environment
+        for k in mpKeys {
+            precondition(mpOffEnv[k] == nil, "mesh-pull key \(k) remained after turning off")
+        }
+
+        // Play-screen invite predicate strictly gates to Apple 7–8 and never spams Apple 9+/enabled/dismissed users.
+        func invite(
+            gpuFamily: Int?,
+            fallback: Bool = false,
+            needsSetup: Bool = false,
+            running: Bool = false,
+            settingUp: Bool = false,
+            hasExe: Bool = true,
+            enabled: Bool = false,
+            dismissed: Bool = false
+        ) -> Bool {
+            Settings.shouldShowMeshPullInvite(
+                gpuFamily: gpuFamily,
+                fallbackApple7Or8: fallback,
+                needsSetup: needsSetup,
+                running: running,
+                settingUp: settingUp,
+                hasExe: hasExe,
+                meshPullEnabled: enabled,
+                dismissed: dismissed
+            )
+        }
+        precondition(invite(gpuFamily: 7), "Apple 7 (M1) should see mesh-pull invite")
+        precondition(invite(gpuFamily: 8), "Apple 8 (M2) should see mesh-pull invite")
+        precondition(!invite(gpuFamily: 9), "Apple 9 (M3/M4) must never see mesh-pull invite")
+        precondition(!invite(gpuFamily: 10), "Apple 10 (M5) must never see mesh-pull invite")
+        precondition(!invite(gpuFamily: 7, enabled: true), "invite must hide once enabled")
+        precondition(!invite(gpuFamily: 7, dismissed: true), "invite must hide once dismissed")
+        precondition(!invite(gpuFamily: 7, needsSetup: true))
+        precondition(!invite(gpuFamily: 7, running: true))
+        precondition(!invite(gpuFamily: 7, settingUp: true))
+        precondition(!invite(gpuFamily: 7, hasExe: false))
+        precondition(invite(gpuFamily: nil, fallback: true))
+        precondition(!invite(gpuFamily: nil, fallback: false))
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps + RectVertex + NoBoundsCompute + NoFence + MeshPull)")
     }
 }

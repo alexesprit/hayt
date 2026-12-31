@@ -42,7 +42,7 @@ struct Option: Identifiable {
         case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
         case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE": "Off (default)"
-        case "HAYT_METAL_RECT_VERTEX": "Off (default)"
+        case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
         }
@@ -408,6 +408,11 @@ let advancedExperimental = [
     Option("NOFENCE", "Volumetric-light read-only UAV loads (experimental)", "1:On|0:Off",
            "Off by default (experimental). Re-annotates pre-write heap UAV texture loads in volumetric-light compute passes as read-only views to avoid AGX texture fences and register spilling.",
            detail: "Targets 32 volumetric-light gather compute shaders. Turning it On triggers a one-time shader pre-warm.",
+           badges: [.experimental, .retranslatesShaders]),
+    Option("METAL_MESH_PULL", "Compute mesh-pull (M1/M2 test)",
+           "all:Full — All passes + clip/linked (recommended test)|all-256:Full — 256 MiB ring (16 GB low-RAM)|all-safe:Safe full — Plain mesh only (no clip/linked)|depth:Depth & shadows only (safest)",
+           "Off by default (experimental, M1/M2 Apple 7–8). Replaces emulated mesh shaders with compute + vertex-pull.",
+           detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On automatically applies the tested companion flags and triggers a one-time shader pre-warm. Start on Full; step down to 256 MiB, Safe full, or Depth only if needed. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
            badges: [.experimental, .retranslatesShaders])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
@@ -916,6 +921,111 @@ struct Settings: Codable {
         extra.removeValue(forKey: "HAYT_NOFENCE")
     }
 
+    /// Whether this Mac uses Apple GPU family 7 or 8 (M1/M2), which emulate mesh shaders
+    /// and are the target hardware for opt-in compute mesh-pull testing.
+    /// Mutable so launcher unit tests can exercise both Apple 7/8 and Apple 9+ paths.
+    static var isApple7Or8 = MTLCreateSystemDefaultDevice().map { device in
+        let hasApple7 = MTLGPUFamily(rawValue: 1007).map(device.supportsFamily) ?? false
+        let hasApple9 = MTLGPUFamily(rawValue: 1009).map(device.supportsFamily) ?? false
+        return hasApple7 && !hasApple9
+    } ?? false
+
+    /// Incremental compute mesh-pull test steps for M1/M2 (Apple 7–8) testers.
+    enum MeshPullStep: String, CaseIterable, Identifiable {
+        case full = "all"
+        case lowRAM = "all-256"
+        case safeFull = "all-safe"
+        case depthOnly = "depth"
+
+        var id: String { rawValue }
+
+        var label: String {
+            switch self {
+            case .full: "Full (all + clip/linked)"
+            case .lowRAM: "Full — 256 MiB ring (16 GB)"
+            case .safeFull: "Safe full (plain mesh only)"
+            case .depthOnly: "Depth & shadows only"
+            }
+        }
+
+        var shortLabel: String {
+            switch self {
+            case .full: "Full"
+            case .lowRAM: "256 MiB"
+            case .safeFull: "Safe full"
+            case .depthOnly: "Depth only"
+            }
+        }
+
+        var runtimeMode: String {
+            switch self {
+            case .depthOnly: "depth"
+            case .full, .lowRAM, .safeFull: "all"
+            }
+        }
+
+        var more: String? {
+            switch self {
+            case .full, .lowRAM: "clip,linked"
+            case .safeFull, .depthOnly: nil
+            }
+        }
+
+        var ringMB: String? {
+            switch self {
+            case .lowRAM: "256"
+            case .full, .safeFull, .depthOnly: nil
+            }
+        }
+    }
+
+    var meshPullStep: MeshPullStep? {
+        let raw = (values["HAYT_METAL_MESH_PULL"] ?? extra["HAYT_METAL_MESH_PULL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return MeshPullStep(rawValue: raw)
+    }
+
+    var meshPullMode: String? {
+        if let step = meshPullStep { return step.runtimeMode }
+        let raw = (values["HAYT_METAL_MESH_PULL"] ?? extra["HAYT_METAL_MESH_PULL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1" ? "1" : nil
+    }
+
+    var isMeshPullEnabled: Bool { meshPullMode != nil }
+
+    mutating func selectMeshPullStep(_ step: MeshPullStep) {
+        values["HAYT_METAL_MESH_PULL"] = step.rawValue
+        extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+    }
+
+    mutating func setMeshPullTestEnabled(_ enabled: Bool, mode: String = "all") {
+        values["HAYT_METAL_MESH_PULL"] = enabled ? mode : nil
+        extra.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+    }
+
+    /// Pure visibility predicate for the Play-tab M1/M2 compute mesh-pull invite banner.
+    /// Strictly gated to Apple GPU families 7–8 (M1/M2) so Apple 9+ and already-configured
+    /// or dismissed users are never spammed.
+    static func shouldShowMeshPullInvite(
+        gpuFamily: Int?,
+        fallbackApple7Or8: Bool = Settings.isApple7Or8,
+        needsSetup: Bool,
+        running: Bool,
+        settingUp: Bool,
+        hasExe: Bool,
+        meshPullEnabled: Bool,
+        dismissed: Bool
+    ) -> Bool {
+        let onTargetFamily: Bool
+        if let fam = gpuFamily, fam > 0 {
+            onTargetFamily = fam >= 7 && fam <= 8
+        } else {
+            onTargetFamily = fallbackApple7Or8
+        }
+        return onTargetFamily && !needsSetup && !running && !settingUp && hasExe && !meshPullEnabled && !dismissed
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
@@ -1122,6 +1232,24 @@ struct Settings: Codable {
         }
         if !isNoFenceEnabled {
             result.removeValue(forKey: "HAYT_NOFENCE")
+        }
+        if let mode = meshPullMode {
+            let step = meshPullStep
+            result["HAYT_METAL_MESH_PULL"] = mode
+            if let more = step?.more, (result["HAYT_METAL_MESH_PULL_MORE"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_MORE"] = more
+            }
+            if (result["HAYT_METAL_PULL_LEAN"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_LEAN"] = "reads"
+            }
+            if (result["HAYT_METAL_PULL_ONE_ENC"] ?? "").isEmpty {
+                result["HAYT_METAL_PULL_ONE_ENC"] = "1"
+            }
+            if let mb = step?.ringMB, (result["HAYT_METAL_MESH_PULL_MB"] ?? "").isEmpty {
+                result["HAYT_METAL_MESH_PULL_MB"] = mb
+            }
+        } else {
+            result.removeValue(forKey: "HAYT_METAL_MESH_PULL")
         }
         return result
     }
