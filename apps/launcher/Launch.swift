@@ -41,7 +41,7 @@ struct Option: Identifiable {
         case "HAYT_PROFILE": "Default (Auto for this Mac)"
         case "HAYT_FPS_CAP": "Uncapped (default)"
         case "HAYT_FULL_REFLECTIONS": "Automatic (follows Pro)"
-        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE": "Off (default)"
+        case "HAYT_METALFX_FG_SHADOWS", "HAYT_FIRST_LEVEL", "HAYT_METAL_TILE_SURVEY", "HAYT_SKIP_MOVIES", "HAYT_NOFENCE", "HAYT_MTL4_RT_LANE": "Off (default)"
         case "HAYT_METAL_RECT_VERTEX", "HAYT_METAL_MESH_PULL": "Off (default)"
         case "HAYT_DIRECT_TEXTURES", "HAYT_IDLE_TEXTURE_MEMORY", "HAYT_SERIES_S_POOLS", "HAYT_METAL_BOUNDS": "Automatic (default)"
         default: "Default"
@@ -432,7 +432,11 @@ let advancedExperimental = [
            "all:Full — All passes + clip/linked (recommended test)|all-256:Full — 256 MiB ring (16 GB low-RAM)|all-safe:Safe full — Plain mesh only (no clip/linked)|depth:Depth & shadows only (safest)",
            "Off by default (experimental, M1/M2 Apple 7–8). Replaces emulated mesh shaders with compute + vertex-pull.",
            detail: "Designed for M1/M2 Macs without dedicated mesh shader hardware. Turning it On automatically applies the tested companion flags and triggers a one-time shader pre-warm. Start on Full; step down to 256 MiB, Safe full, or Depth only if needed. Leave Off on M3/M4/M5 (which have hardware mesh shaders).",
-           badges: [.experimental, .retranslatesShaders])
+           badges: [.experimental, .retranslatesShaders]),
+    Option("MTL4_RT_LANE", "Async Metal 4 RT lane (M3–M5 test)", "1:On|0:Off",
+           "Off by default (experimental, M3/M4/M5 with ray tracing). Runs Metal 4 RT structure builds on an async compute lane beside drawing.",
+           detail: "Designed for Apple 9+ (M3/M4/M5) Macs on macOS 26+ with Hardware Rays enabled. Leave Off if you see ray-tracing flicker or stalls.",
+           badges: [.experimental])
 ]
 let compute = [Option("COMPUTE_PACK", "Compute helpers of your shader folder"), Option("BVH_BRANCH", "Traversal mode", "2:Previous|3:Standard|4:Experimental")]
 let hybrid = [Option("RAYS_PLUS", "Load all replacements")]
@@ -696,6 +700,125 @@ struct TroubleshootLaunchOptions: Equatable {
     var profileOverride: String? = nil    // optional temporary --profile override
     var runtimeOverride: String? = nil    // optional temporary --runtime override
     var extraOverrides: [String: String] = [:] // temporary --set KEY=VAL overrides
+}
+
+/// Hardware-targeted opt-in experiments surfaced in the unified Play-screen Experiment Card.
+enum ExperimentID: String, CaseIterable, Identifiable, Equatable, Hashable {
+    case meshPull = "mesh-pull"
+    case rectVertex = "rect-vertex"
+    case noBoundsCompute = "bounds-gfx"
+    case noFence = "nofence"
+    case rtLane = "rt-lane"
+    case firstLevel = "first-level"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .meshPull: "Faster 3D geometry (Mesh-Pull)"
+        case .rectVertex: "Faster 2D effects & menus"
+        case .noBoundsCompute: "Faster background GPU work"
+        case .noFence: "Faster fog & lighting"
+        case .rtLane: "Parallel ray-tracing updates"
+        case .firstLevel: "Lower memory spikes"
+        }
+    }
+
+    var badge: String {
+        switch self {
+        case .meshPull: "Big FPS boost"
+        case .rectVertex: "Lighter GPU load"
+        case .noBoundsCompute: "Big FPS boost"
+        case .noFence: "Faster lighting"
+        case .rtLane: "Smoother RT"
+        case .firstLevel: "Saves RAM"
+        }
+    }
+
+    var requiresShaderPrewarm: Bool {
+        switch self {
+        case .meshPull, .rectVertex, .noBoundsCompute, .noFence: true
+        case .rtLane, .firstLevel: false
+        }
+    }
+
+    var flagTooltip: String {
+        switch self {
+        case .meshPull: "HAYT_METAL_MESH_PULL"
+        case .rectVertex: "HAYT_METAL_RECT_VERTEX=1"
+        case .noBoundsCompute: "HAYT_METAL_BOUNDS=nobounds_compute + HAYT_METAL_NULL_GUARD=1"
+        case .noFence: "HAYT_NOFENCE=1"
+        case .rtLane: "HAYT_MTL4_RT_LANE=1"
+        case .firstLevel: "HAYT_FIRST_LEVEL=1"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .meshPull:
+            "Works around missing mesh-shader hardware on M1/M2 for higher FPS. Start on Full; step down to 256M (16 GB) or Safe / Depth if anything looks off."
+        case .rectVertex:
+            "Draws flat effects and UI boxes directly instead of emulating console geometry on M1/M2."
+        case .noBoundsCompute:
+            "Skips extra safety checks on compute shaders while keeping them on 3D graphics with a memory guard."
+        case .noFence:
+            "Lets fog and light-beam shaders read textures faster without extra GPU waits."
+        case .rtLane:
+            "Updates ray-tracing scene data in the background while frames draw."
+        case .firstLevel:
+            "Delays full-resolution textures until viewed to cut RAM spikes during fast travel (may cause brief pop-in)."
+        }
+    }
+}
+
+/// Pure hardware gating policy for the unified Play-screen Experiment Card.
+/// Keeps Apple 7–8 experiments strictly off Apple 9+ Macs and vice versa.
+enum ExperimentCatalog {
+    static func eligible(
+        gpuFamily: Int?,
+        fallbackApple7Or8: Bool,
+        ramGB: Int,
+        macosMajor: Int,
+        raysEnabled: Bool
+    ) -> [ExperimentID] {
+        let isApple7Or8: Bool
+        let isApple9Plus: Bool
+        if let fam = gpuFamily, fam > 0 {
+            isApple7Or8 = fam >= 7 && fam <= 8
+            isApple9Plus = fam >= 9
+        } else {
+            isApple7Or8 = fallbackApple7Or8
+            isApple9Plus = !fallbackApple7Or8
+        }
+
+        var list: [ExperimentID] = []
+        if isApple7Or8 {
+            list.append(.meshPull)
+            list.append(.rectVertex)
+            list.append(.noBoundsCompute)
+        }
+        list.append(.noFence)
+        if isApple9Plus && macosMajor >= 26 && raysEnabled {
+            list.append(.rtLane)
+        }
+        if ramGB > 0 && ramGB <= 24 {
+            list.append(.firstLevel)
+        }
+        return list
+    }
+
+    static func shouldShowCard(
+        eligible: [ExperimentID],
+        needsSetup: Bool,
+        running: Bool,
+        settingUp: Bool,
+        hasExe: Bool,
+        anyActive: Bool,
+        dismissed: Bool
+    ) -> Bool {
+        guard !eligible.isEmpty, !needsSetup, !running, !settingUp, hasExe else { return false }
+        return anyActive || !dismissed
+    }
 }
 
 struct Settings: Codable {
@@ -1045,6 +1168,162 @@ struct Settings: Codable {
         return onTargetFamily && !needsSetup && !running && !settingUp && hasExe && !meshPullEnabled && !dismissed
     }
 
+    /// User-overridden keys implicated by `EffectiveConfig.fallbacks` or `diagnostics`
+    /// that can be cleared in one click to restore safe defaults.
+    struct PreflightFixPlan: Equatable {
+        let keys: [String]
+        var isEmpty: Bool { keys.isEmpty }
+    }
+
+    /// Computes which saved user overrides (`values` / `extra`) triggered pre-flight
+    /// fallbacks or warnings/conflicts. Purely host-forced fallbacks with no user override
+    /// return an empty plan.
+    func preflightFixPlan(for config: EffectiveConfig) -> PreflightFixPlan {
+        var found = Set<String>()
+        func addIfOverridden(_ key: String) {
+            if values[key] != nil || extra[key] != nil {
+                found.insert(key)
+            }
+        }
+        func inspectImplicatedKey(_ key: String) {
+            addIfOverridden(key)
+            if key == "HAYT_UPSCALER" || key == "HAYT_FSR4" {
+                if let choice = values[upscaler.id], choice.hasPrefix("fsr4-") {
+                    found.insert(upscaler.id)
+                }
+                addIfOverridden("HAYT_FSR4_MODE")
+            } else if key == "HAYT_RAYS" {
+                addIfOverridden("RAYS")
+            }
+        }
+        for fb in config.fallbacks {
+            inspectImplicatedKey(fb.key)
+        }
+        for diag in config.diagnostics {
+            if diag.key == "HAYT_FPS_CAP" && diag.message.contains("HAYT_FRAME_RATE") {
+                addIfOverridden("HAYT_FRAME_RATE")
+                continue
+            }
+            inspectImplicatedKey(diag.key)
+        }
+        return PreflightFixPlan(keys: found.sorted())
+    }
+
+    /// Clears saved user overrides identified by `preflightFixPlan(for:)`, returning the number of keys removed.
+    @discardableResult
+    mutating func applyPreflightFix(for config: EffectiveConfig) -> Int {
+        let plan = preflightFixPlan(for: config)
+        var cleared = 0
+        for key in plan.keys {
+            let removedVal = values.removeValue(forKey: key) != nil
+            let removedExtra = extra.removeValue(forKey: key) != nil
+            if removedVal || removedExtra { cleared += 1 }
+        }
+        return cleared
+    }
+
+    var isRtLaneEnabled: Bool {
+        let raw = (values["HAYT_MTL4_RT_LANE"] ?? extra["HAYT_MTL4_RT_LANE"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return !raw.isEmpty && raw != "0"
+    }
+
+    mutating func setRtLaneTestEnabled(_ enabled: Bool) {
+        values["HAYT_MTL4_RT_LANE"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_MTL4_RT_LANE")
+    }
+
+    var isFirstLevelEnabled: Bool {
+        let raw = (values["HAYT_FIRST_LEVEL"] ?? extra["HAYT_FIRST_LEVEL"] ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return raw == "1"
+    }
+
+    mutating func setFirstLevelTestEnabled(_ enabled: Bool) {
+        values["HAYT_FIRST_LEVEL"] = enabled ? "1" : nil
+        extra.removeValue(forKey: "HAYT_FIRST_LEVEL")
+    }
+
+    func effectiveRaysEnabled(effective: EffectiveConfig?) -> Bool {
+        let raw = (values["RAYS"] ?? effective?.env["HAYT_RAYS"] ?? "0")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .lowercased()
+        return ["1", "hw", "hybrid", "compute"].contains(raw)
+    }
+
+    func isExperimentActive(_ id: ExperimentID) -> Bool {
+        switch id {
+        case .meshPull: isMeshPullEnabled
+        case .rectVertex: isRectVertexEnabled
+        case .noBoundsCompute: isNoBoundsComputeEnabled
+        case .noFence: isNoFenceEnabled
+        case .rtLane: isRtLaneEnabled
+        case .firstLevel: isFirstLevelEnabled
+        }
+    }
+
+    func activeExperiments(from list: [ExperimentID] = ExperimentID.allCases) -> [ExperimentID] {
+        list.filter { isExperimentActive($0) }
+    }
+
+    var anyExperimentActive: Bool {
+        ExperimentID.allCases.contains { isExperimentActive($0) }
+    }
+
+    var activeExperimentTags: [String] {
+        var tags: [String] = []
+        if isMeshPullEnabled {
+            let stepTag: String = switch meshPullStep {
+            case .full: "mesh-pull full"
+            case .lowRAM: "mesh-pull full-256m"
+            case .safeFull: "mesh-pull safe-full"
+            case .depthOnly: "mesh-pull depth"
+            case nil: "mesh-pull \(meshPullMode ?? "on")"
+            }
+            tags.append(stepTag)
+        }
+        if isRectVertexEnabled { tags.append("rect-vertex") }
+        if isNoBoundsComputeEnabled { tags.append("bounds-gfx") }
+        if isNoFenceEnabled { tags.append("nofence") }
+        if isRtLaneEnabled { tags.append("rt-lane") }
+        if isFirstLevelEnabled { tags.append("first-level") }
+        return tags
+    }
+
+    mutating func setExperiment(_ id: ExperimentID, enabled: Bool) {
+        switch id {
+        case .meshPull: setMeshPullTestEnabled(enabled)
+        case .rectVertex: setRectVertexTestEnabled(enabled)
+        case .noBoundsCompute: setNoBoundsComputeTestEnabled(enabled)
+        case .noFence: setNoFenceTestEnabled(enabled)
+        case .rtLane: setRtLaneTestEnabled(enabled)
+        case .firstLevel: setFirstLevelTestEnabled(enabled)
+        }
+    }
+
+    mutating func enableRecommendedExperiments(from eligible: [ExperimentID], ramGB: Int) {
+        for exp in eligible {
+            switch exp {
+            case .meshPull:
+                selectMeshPullStep((ramGB > 0 && ramGB <= 18) ? .lowRAM : .full)
+            case .rectVertex, .noBoundsCompute, .noFence, .rtLane:
+                setExperiment(exp, enabled: true)
+            case .firstLevel:
+                break
+            }
+        }
+    }
+
+    mutating func disableAllExperiments() {
+        for exp in ExperimentID.allCases {
+            setExperiment(exp, enabled: false)
+        }
+        for key in ["HAYT_METAL_NULL_GUARD", "HAYT_METAL_MESH_PULL_MORE", "HAYT_METAL_PULL_LEAN", "HAYT_METAL_PULL_ONE_ENC", "HAYT_METAL_MESH_PULL_MB"] {
+            values.removeValue(forKey: key)
+            extra.removeValue(forKey: key)
+        }
+    }
+
     /// The Upscaler choices listed: omit whichever option is already shown as the default entry.
     var upscalerChoices: [(String, String)] {
         Self.fsrDefaultOnChip
@@ -1269,6 +1548,12 @@ struct Settings: Codable {
             }
         } else {
             result.removeValue(forKey: "HAYT_METAL_MESH_PULL")
+        }
+        if !isRtLaneEnabled {
+            result.removeValue(forKey: "HAYT_MTL4_RT_LANE")
+        }
+        if !isFirstLevelEnabled {
+            result.removeValue(forKey: "HAYT_FIRST_LEVEL")
         }
         return result
     }
@@ -1529,14 +1814,26 @@ struct Settings: Codable {
             && fm.fileExists(atPath: dir.appendingPathComponent("build/fsr412_native_1080").path)
     }
 
-    /// Whether the optional ARM64 FSR 4 v5.3 upscaler is ready: its Wine OR Mast bridge in the checkout and a v5.3 runtime folder.
+    /// Whether the optional ARM64 FSR 4 v5.3 upscaler is installed: its v5.3 runtime folder and a built Wine or Mast bridge.
+    /// Does not return false solely because `bridge/metal/*.h` was updated by a git pull — `hayt run` rebuilds stale bridges automatically.
     static func fsrInstalled(root: URL, runtime: URL? = nil) -> Bool {
         let fm = FileManager.default
         let runtime = runtime ?? fsrRuntime(root: root)
         let dir = "target/metal-arm64-fsr4"
-        // A bridge older than its sources is rebuilt by `hayt run`, so it does not count as installed.
-        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
         guard fsrIsV53(runtime) else { return false }
+        let hasWineBridge = fm.fileExists(atPath: root.appendingPathComponent("\(dir)/aarch64-windows/hayt_metal.dll").path)
+            && fm.fileExists(atPath: root.appendingPathComponent("\(dir)/aarch64-unix/hayt_metal.so").path)
+        let hasMastBridge = fm.fileExists(atPath: root.appendingPathComponent("\(dir)/mast-bridges/hayt-metal/libhayt_metal_mast.dylib").path)
+            && fm.fileExists(atPath: root.appendingPathComponent("\(dir)/mast-bridges/hayt-metal/bridge.conf").path)
+        return hasWineBridge || hasMastBridge
+    }
+
+    /// True when the installed FSR 4 bridge binary is older than its local bridge sources and will rebuild automatically on next launch.
+    static func fsrBridgeNeedsRebuild(root: URL, runtime: URL? = nil) -> Bool {
+        guard fsrInstalled(root: root, runtime: runtime) else { return false }
+        let fm = FileManager.default
+        let dir = "target/metal-arm64-fsr4"
+        func modified(_ url: URL) -> Date? { (try? fm.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date }
         let built: Date
         if let dll = modified(root.appendingPathComponent("\(dir)/aarch64-windows/hayt_metal.dll")),
            let so = modified(root.appendingPathComponent("\(dir)/aarch64-unix/hayt_metal.so")) {
@@ -1550,24 +1847,25 @@ struct Settings: Codable {
         for source in ["tools/macos/build-metal-bridge.sh", "bridge/fsr4/build.sh",
                        "bridge/fsr4/simd_kernels.metal", "bridge/fsr4/simd_epilogue.h",
                        "bridge/fsr4/simd_kernels.py", "tools/metal/fg-projection/projected.h"] {
-            if let changed = modified(root.appendingPathComponent(source)), changed > built { return false }
+            if let changed = modified(root.appendingPathComponent(source)), changed > built { return true }
         }
-        for dir in [root.appendingPathComponent("bridge/metal"),
-                    root.appendingPathComponent("tools/metal/frame-replay")] {
-            let isBridge = dir.lastPathComponent == "metal"
-            for file in (try? fm.contentsOfDirectory(atPath: dir.path)) ?? [] {
+        for sourceDir in [root.appendingPathComponent("bridge/metal"),
+                          root.appendingPathComponent("tools/metal/frame-replay")] {
+            let isBridge = sourceDir.lastPathComponent == "metal"
+            for file in (try? fm.contentsOfDirectory(atPath: sourceDir.path)) ?? [] {
                 let input = isBridge
                     ? file.hasSuffix(".h") || (file.hasPrefix("dualsense") && file.hasSuffix(".m"))
                     : file.hasSuffix("capture.h")
-                if input, let changed = modified(dir.appendingPathComponent(file)), changed > built { return false }
+                if input, let changed = modified(sourceDir.appendingPathComponent(file)), changed > built { return true }
             }
         }
-        return true
+        return false
     }
 
     /// True when v5.3 is not ready yet, but an older FSR 4 runtime (v4.7 or earlier) is present and must be updated.
     static func fsrNeedsUpdate(root: URL, runtime: URL? = nil, legacyDirs: [URL]? = nil) -> Bool {
-        guard !fsrInstalled(root: root, runtime: runtime) else { return false }
+        let resolvedRuntime = runtime ?? fsrRuntime(root: root)
+        guard !fsrIsV53(resolvedRuntime), !fsrInstalled(root: root, runtime: resolvedRuntime) else { return false }
         let fm = FileManager.default
         func hasLegacyRuntime(_ dir: URL) -> Bool {
             guard !fsrIsV53(dir) else { return false }
