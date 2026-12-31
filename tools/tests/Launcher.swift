@@ -766,6 +766,84 @@ struct LauncherTests {
         let rsProg = SetupProgress.parse(kind: .redstone, output: "redstone: downloading AMD FidelityFX SDK 2.4.0\nredstone: running GPU smoke test (smoke.sh --json)\n")
         precondition(rsProg.stepIndex == 3 && rsProg.totalSteps == 4)
 
-        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone)")
+        // 20. Target frame-rate cap (HAYT_FPS_CAP), FG multiplier copy, and new built-in profiles
+        let fpsCapOpt = allOptions.first { $0.id == "HAYT_FPS_CAP" }
+        precondition(fpsCapOpt != nil, "HAYT_FPS_CAP option must be exposed in Graphics")
+        precondition(fpsCapOpt?.defaultLabel == "Uncapped (default)")
+        precondition(!Settings.presetControlledKeys.contains("HAYT_FPS_CAP"), "HAYT_FPS_CAP must survive preset switching")
+
+        let fgMultOpt = allOptions.first { $0.id == "HAYT_FG_MULTIPLIER" }
+        precondition(fgMultOpt != nil)
+        precondition(fgMultOpt!.choices.contains { $0.0 == "2" && $0.1.contains("Recommended") })
+        precondition(!fgMultOpt!.choices.contains { $0.1.localizedCaseInsensitiveContains("experimental") })
+        precondition(!fgMultOpt!.hint.localizedCaseInsensitiveContains("experimental"))
+
+        var capSet = Settings(exe: exe.path, folder: temp.path)
+        capSet.values["HAYT_METALFX_FG"] = "redstone"
+        capSet.values["HAYT_FG_MULTIPLIER"] = "3"
+        capSet.values["HAYT_REDSTONE_NEURAL"] = "worker"
+        capSet.values["HAYT_FPS_CAP"] = "40"
+        precondition(capSet.fgPausedByFpsCap)
+        let capActiveIDs = Set(capSet.activeOptions(redstoneInstalled: true).map(\.id))
+        precondition(capActiveIDs.contains("HAYT_METALFX_FG"), "FG row must stay visible (paused) below 60 FPS")
+        precondition(!capActiveIDs.contains("HAYT_FG_MULTIPLIER"))
+        precondition(!capActiveIDs.contains("HAYT_REDSTONE_NEURAL"))
+        precondition(capSet.recipeSummary(effective: nil, fsrInstalled: false, redstoneInstalled: true).contains("40 FPS cap"))
+        let benchProc = capSet.process(root: repo, benchmarkMode: true)
+        precondition(benchProc.environment?["HAYT_FPS_CAP"] == "0", "benchmark mode must clear HAYT_FPS_CAP")
+        capSet.selectPreset("performance-1080p-rt")
+        precondition(capSet.values["HAYT_FPS_CAP"] == "40", "selectPreset must preserve HAYT_FPS_CAP")
+
+        for profID in ["max-fps-720p", "max-fps-1080p", "performance-1080p-rt"] {
+            precondition(runProfile.choices.contains { $0.0 == profID }, "missing runProfile choice \(profID)")
+            precondition(Settings.recommendedMinRAMGB(forProfile: profID) == nil)
+        }
+
+        // 21. Non-destructive Custom preset snapshot capture and restore
+        var customSet = Settings(exe: exe.path, folder: temp.path)
+        precondition(customSet.captureCustomSnapshot() == nil, "clean Auto preset must not capture a Custom snapshot")
+        customSet.selectPreset("seriesx-1440p-rt")
+        precondition(customSet.captureCustomSnapshot() == nil, "clean curated preset must not capture a Custom snapshot")
+        customSet.values["HAYT_PROFILE"] = "seriesx-1440p-high-rt"
+        customSet.values["HAYT_OUTPUT"] = "2304x1440"
+        customSet.values["HAYT_CROWD_DENSITY"] = "0.8"
+        customSet.values["HAYT_FPS_CAP"] = "60"
+        customSet.values["HAYT_KEYMAP"] = "xbox"
+        let snap = customSet.captureCustomSnapshot()
+        precondition(snap != nil, "Custom settings must produce a snapshot")
+        precondition(snap?.profile == "seriesx-1440p-high-rt")
+        precondition(snap?.overrides["HAYT_OUTPUT"] == "2304x1440")
+        precondition(snap?.overrides["HAYT_CROWD_DENSITY"] == "0.8")
+        precondition(snap?.overrides["HAYT_FPS_CAP"] == nil, "non-preset choices stay outside the Custom snapshot")
+
+        // Switch away to Auto, then to 1440p RT, then restore Custom.
+        customSet.selectPreset("default")
+        precondition(customSet.captureCustomSnapshot() == nil)
+        customSet.selectPreset("seriesx-1440p-rt")
+        customSet.values["HAYT_FPS_CAP"] = "40"
+        customSet.restoreCustomSnapshot(snap!)
+        precondition(customSet.activePresetID == "custom")
+        precondition(customSet.selectedProfile == "seriesx-1440p-high-rt")
+        precondition(customSet.values["HAYT_OUTPUT"] == "2304x1440")
+        precondition(customSet.values["HAYT_CROWD_DENSITY"] == "0.8")
+        precondition(customSet.values["HAYT_FPS_CAP"] == "40", "restoreCustomSnapshot must preserve non-preset choices")
+        precondition(customSet.values["HAYT_KEYMAP"] == "xbox")
+
+        // 22. Multi-step prewarm progress labeling
+        let shProg = PrewarmProgress(stage: "shaders", done: 1200, total: 25000, pct: 5, elapsedSeconds: 9)
+        let shScan = PrewarmProgress(stage: "shaders", done: 0, total: 0, pct: 0, elapsedSeconds: 2)
+        let plIndex = PrewarmProgress(stage: "pipelines", done: 0, total: 0, pct: 0, elapsedSeconds: 4)
+        let plBuild = PrewarmProgress(stage: "pipelines", done: 50, total: 100, pct: 50, elapsedSeconds: 12)
+        precondition(shProg.stepInfo(mode: "auto", hasEarlyPipelines: false) == nil)
+        precondition(shProg.stepInfo(mode: "auto", hasEarlyPipelines: true).map { $0 == (1, 2) } == true)
+        precondition(plIndex.stepInfo(mode: "auto", hasEarlyPipelines: true).map { $0 == (2, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "auto", hasEarlyPipelines: false).map { $0 == (2, 2) } == true)
+        precondition(shProg.stepInfo(mode: "pipelines", hasEarlyPipelines: false).map { $0 == (1, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "pipelines", hasEarlyPipelines: false).map { $0 == (2, 2) } == true)
+        precondition(plBuild.stepInfo(mode: "recent", hasEarlyPipelines: true) == nil)
+        precondition(plIndex.detailLine == "Indexing pipelines… · 4s")
+        precondition(shScan.detailLine == "Scanning shaders… · 2s")
+
+        print("Launcher tests passed (ARM64-only + RunConfig JSON + MemoryEstimate + UX + SetupProgress + HardwareDefault + AutoPrewarm + CrashGate + Redstone + FpsCap + CustomRestore + PrewarmSteps)")
     }
 }

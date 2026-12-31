@@ -83,10 +83,12 @@ final class Session: ObservableObject {
     @Published var effectiveConfig: EffectiveConfig?
     @Published var baselineConfig: EffectiveConfig?
     @Published var hasHDRDisplay: Bool = Displays.hasHDRDisplay
+    @Published var maxDisplayHz: Int = Displays.maxDisplayHz
     @Published var connectedDisplays: [ConnectedDisplay] = Displays.connected()
     @Published var installState: InstallState
     @Published var setupPrerequisitesReady = false
     @Published var customPresetSelected = false
+    @Published var savedCustomSnapshot: CustomPresetSnapshot? = nil
     @Published var lastSessionPeakRAMGB: Double?
     @Published var memorySnapshot: HostMemorySnapshot = .current()
     var memoryPressure: HostMemoryPressure { memorySnapshot.pressure }
@@ -190,6 +192,8 @@ final class Session: ObservableObject {
     func refreshDisplays() {
         let hdr = Displays.hasHDRDisplay
         if hasHDRDisplay != hdr { hasHDRDisplay = hdr }
+        let hz = Displays.maxDisplayHz
+        if maxDisplayHz != hz { maxDisplayHz = hz }
         let displays = Displays.connected()
         if connectedDisplays != displays { connectedDisplays = displays }
     }
@@ -226,10 +230,24 @@ final class Session: ObservableObject {
         )
     }
 
-    func selectPreset(_ profileID: String) {
+    func selectPreset(_ profileID: String, clearSavedCustom: Bool = false) {
+        if clearSavedCustom {
+            savedCustomSnapshot = nil
+        } else if let snap = settings.captureCustomSnapshot() {
+            savedCustomSnapshot = snap
+        }
         customPresetSelected = false
         settings.selectPreset(profileID)
         refreshEffectiveConfig(immediate: true)
+    }
+
+    @discardableResult
+    func restoreCustomPreset() -> Bool {
+        guard settings.activePresetID != "custom", let snap = savedCustomSnapshot else { return false }
+        customPresetSelected = false
+        settings.restoreCustomSnapshot(snap)
+        refreshEffectiveConfig(immediate: true)
+        return true
     }
 
     func refreshEffectiveConfig(immediate: Bool = false) {
@@ -321,6 +339,8 @@ final class Session: ObservableObject {
     @Published var metalWatchSubmittedKey = ""
     @Published var metalWatchDismissedKey = ""
     @Published var prewarmState: PrewarmGateState = .idle
+    @Published var prewarmMode = "auto"
+    @Published var prewarmHasEarlyPipelines = false
     @Published var prewarmModeLabel = "Shaders & Metal IR"
     @Published var launchAfterPrewarm = false
     @Published var dmg: URL?
@@ -337,8 +357,10 @@ final class Session: ObservableObject {
     private var telemetrySampler: LiveTelemetrySampler?
     private var prewarmTask: Process?
     private var prewarmTimer: Timer?
+    private var prewarmCancelTimer: Timer?
     private var prewarmGeneration = 0
     private var lastPrewarmFingerprint: String?
+    private var activePrewarmFingerprint: String?
     private var prewarmLogTail = ""
     private var prewarmLineBuffer = ""
 
@@ -703,17 +725,48 @@ final class Session: ObservableObject {
         if temporary, !running, let log { try? fm.removeItem(at: log) }
     }
 
-    func evaluatePrewarmIfNeeded() {
+    private func currentPrewarmFingerprint() -> String {
         let shaderKey = (effectiveConfig?.shader_hash).flatMap { $0.isEmpty ? nil : $0 } ?? settings.selectedProfile
         let cacheDir = settings.extra["HAYT_CACHE_DIR"] ?? ""
-        let fingerprint = "\(settings.exe)|\(activeTranslator)|\(cacheDir)|\(settings.prewarmDisabled)|\(isMemoryHardBlocked)|\(mastUpgradeBlocksPlay)|\(fsrUpdateBlocksPlay)|\(shaderKey)"
+        return "\(settings.exe)|\(activeTranslator)|\(cacheDir)|\(settings.prewarmDisabled)|\(isMemoryHardBlocked)|\(mastUpgradeBlocksPlay)|\(fsrUpdateBlocksPlay)|\(shaderKey)"
+    }
+
+    func evaluatePrewarmIfNeeded() {
+        let fingerprint = currentPrewarmFingerprint()
         if needsSetup || mastUpgradeBlocksPlay || fsrUpdateBlocksPlay || settings.exe.isEmpty || settings.problem(root: root) != nil || settings.prewarmDisabled || isMemoryHardBlocked {
+            prewarmCancelTimer?.invalidate()
+            prewarmCancelTimer = nil
             cancelBackgroundPrewarm()
             prewarmState = .idle
             lastPrewarmFingerprint = fingerprint
             return
         }
         if running { return }
+        if let task = prewarmTask, task.isRunning, let activeFP = activePrewarmFingerprint {
+            if fingerprint == activeFP {
+                prewarmCancelTimer?.invalidate()
+                prewarmCancelTimer = nil
+                lastPrewarmFingerprint = fingerprint
+                return
+            }
+            lastPrewarmFingerprint = fingerprint
+            prewarmCancelTimer?.invalidate()
+            prewarmCancelTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: false) { [weak self] _ in
+                Task { @MainActor in
+                    guard let self, self.prewarmCancelTimer != nil else { return }
+                    self.prewarmCancelTimer = nil
+                    guard !self.running else { return }
+                    if self.currentPrewarmFingerprint() != self.activePrewarmFingerprint {
+                        self.cancelBackgroundPrewarm()
+                        self.lastPrewarmFingerprint = nil
+                        self.evaluatePrewarmIfNeeded()
+                    }
+                }
+            }
+            return
+        }
+        prewarmCancelTimer?.invalidate()
+        prewarmCancelTimer = nil
         if fingerprint == lastPrewarmFingerprint && prewarmState != .idle { return }
         lastPrewarmFingerprint = fingerprint
         cancelBackgroundPrewarm()
@@ -734,6 +787,7 @@ final class Session: ObservableObject {
             )
             DispatchQueue.main.async {
                 guard let self, self.prewarmGeneration == gen, !self.running else { return }
+                self.prewarmHasEarlyPipelines = result?.has_early_pipelines ?? false
                 if result?.warm == true {
                     self.prewarmState = .warm
                 } else {
@@ -769,6 +823,8 @@ final class Session: ObservableObject {
         let isManual = mode != "auto"
         prewarmTimer?.invalidate()
         prewarmTimer = nil
+        prewarmCancelTimer?.invalidate()
+        prewarmCancelTimer = nil
         if needsSetup || running || settings.exe.isEmpty { return }
         if isManual {
             if let issue = settings.problem(root: root) {
@@ -782,8 +838,10 @@ final class Session: ObservableObject {
         }
         prewarmGeneration += 1
         let gen = prewarmGeneration
+        let startedFP = currentPrewarmFingerprint()
         prewarmLogTail = ""
         prewarmLineBuffer = ""
+        prewarmMode = mode
         switch mode {
         case "pipelines": prewarmModeLabel = "All pipelines"
         case "recent": prewarmModeLabel = "Recent pipelines"
@@ -809,8 +867,17 @@ final class Session: ObservableObject {
             errPipe.fileHandleForReading.readabilityHandler = nil
             DispatchQueue.main.async {
                 guard let self, self.prewarmGeneration == gen else { return }
+                let finishedFP = self.activePrewarmFingerprint
                 self.prewarmTask = nil
+                self.activePrewarmFingerprint = nil
+                self.prewarmCancelTimer?.invalidate()
+                self.prewarmCancelTimer = nil
                 if proc.terminationStatus == 0 {
+                    if let finishedFP, finishedFP != self.currentPrewarmFingerprint() {
+                        self.lastPrewarmFingerprint = nil
+                        self.evaluatePrewarmIfNeeded()
+                        return
+                    }
                     self.prewarmState = .warm
                     if self.launchAfterPrewarm {
                         self.launchAfterPrewarm = false
@@ -829,8 +896,10 @@ final class Session: ObservableObject {
         do {
             try p.run()
             prewarmTask = p
+            activePrewarmFingerprint = startedFP
         } catch {
             launchAfterPrewarm = false
+            activePrewarmFingerprint = nil
             prewarmState = .failed("Could not start shader prep: \(error.localizedDescription)")
         }
     }
@@ -850,6 +919,14 @@ final class Session: ObservableObject {
     }
 
     func armLaunchAfterPrewarm() {
+        if prewarmCancelTimer != nil {
+            prewarmCancelTimer?.invalidate()
+            prewarmCancelTimer = nil
+            cancelBackgroundPrewarm()
+            launchAfterPrewarm = true
+            startBackgroundPrewarm(fullSpeed: true)
+            return
+        }
         launchAfterPrewarm = true
         switch prewarmState {
         case .coldPending, .failed, .checking:
@@ -909,6 +986,9 @@ final class Session: ObservableObject {
     func cancelBackgroundPrewarm(resetToIdle: Bool = false) {
         prewarmTimer?.invalidate()
         prewarmTimer = nil
+        prewarmCancelTimer?.invalidate()
+        prewarmCancelTimer = nil
+        activePrewarmFingerprint = nil
         prewarmGeneration += 1
         launchAfterPrewarm = false
         if resetToIdle {

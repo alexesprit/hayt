@@ -92,6 +92,8 @@ struct Launcher: View {
     @ViewState private var showLaunchActions = false
     @ViewState private var pendingGraphicsCustomScroll = false
     @ViewState private var highlightCoreGraphics = false
+    @ViewState private var pendingGraphicsDisplayScroll = false
+    @ViewState private var highlightDisplayOptions = false
     @ViewState private var hoveredPage: Page? = nil
     @ViewState private var hoveredCommunity: String? = nil
     static let radicleRID = "rad:zGeax8ekE8HBitQ4gYkBPx6ihY3P"
@@ -146,6 +148,7 @@ struct Launcher: View {
                         Button("Reset") {
                             reset = false
                             s.customPresetSelected = false
+                            s.savedCustomSnapshot = nil
                             s.settings = s.profile.reset(s.settings)
                         }
                         .buttonStyle(DestructiveCapsule())
@@ -251,7 +254,7 @@ struct Launcher: View {
                                 }
                             }
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.horizontal, 32).padding(.top, 20).padding(.bottom, 28)
+                            .padding(.horizontal, 32).padding(.top, 14).padding(.bottom, 28)
                         }
                     }
                     .id(page)
@@ -530,10 +533,25 @@ struct Launcher: View {
         }
     }
 
+    private func triggerDisplayHighlight() {
+        highlightDisplayOptions = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.1) {
+            withAnimation(.easeOut(duration: 0.45)) {
+                highlightDisplayOptions = false
+            }
+        }
+    }
+
     private func openGraphicsCustom() {
         s.customPresetSelected = true
         onlyChangedGraphics = false
         pendingGraphicsCustomScroll = true
+        navigate(to: .graphics)
+    }
+
+    private func openGraphicsDisplay() {
+        onlyChangedGraphics = false
+        pendingGraphicsDisplayScroll = true
         navigate(to: .graphics)
     }
 
@@ -591,48 +609,64 @@ struct Launcher: View {
     }
 
     var header: some View {
-        HStack(alignment: .center, spacing: 12) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 10) {
-                    Text(page.rawValue).font(.system(size: 26, weight: .bold))
-                    if s.profile.isolated {
-                        TelemetryChip(text: "Separate profile", icon: "person.crop.circle", tint: ibad)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 10) {
+                        Text(page.rawValue).font(.system(size: 26, weight: .bold))
+                        if s.profile.isolated {
+                            TelemetryChip(text: "Separate profile", icon: "person.crop.circle", tint: ibad)
+                        }
+                    }
+                    Text(page.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                }
+                .id(page)
+                .transition(.opacity)
+                .animation(.easeInOut(duration: 0.16), value: page)
+                Spacer()
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    TextField("Find a setting", text: $globalSearch)
+                        .textFieldStyle(.plain)
+                        .font(.callout)
+                        .frame(width: 155)
+                    if !globalSearch.isEmpty {
+                        Button { globalSearch = "" } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
                     }
                 }
-                Text(page.subtitle).font(.callout).foregroundStyle(.secondary).lineLimit(1)
-            }
-            .id(page)
-            .transition(.opacity)
-            .animation(.easeInOut(duration: 0.16), value: page)
-            Spacer()
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                TextField("Find a setting", text: $globalSearch)
-                    .textFieldStyle(.plain)
-                    .font(.callout)
-                    .frame(width: 155)
-                if !globalSearch.isEmpty {
-                    Button { globalSearch = "" } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(basaltRaised, in: Capsule())
+                .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 1))
+                if page != .troubleshoot && page != .session && page != .presets && page != .play {
+                    Button("Reset all") { reset = true }
+                        .buttonStyle(.link)
+                        .font(.caption)
                 }
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(basaltRaised, in: Capsule())
-            .overlay(Capsule().stroke(.white.opacity(0.08), lineWidth: 1))
-            if page != .troubleshoot && page != .session && page != .presets && page != .play {
-                Button("Reset all") { reset = true }
-                    .buttonStyle(.link)
-                    .font(.caption)
+            if let cfg = s.effectiveConfig {
+                Rectangle()
+                    .fill(Color.white.opacity(0.07))
+                    .frame(height: 0.5)
+                HeaderMemoryBar(
+                    config: cfg,
+                    lastPeakRAMGB: s.lastSessionPeakRAMGB,
+                    memorySnapshot: s.memorySnapshot,
+                    memoryWarning: s.activeMemoryWarning,
+                    isMemoryHardBlocked: s.isMemoryHardBlocked,
+                    onSwitchProfile: switchPreset,
+                    onOpenAdvanced: { navigate(to: .advanced) }
+                )
             }
         }
-        .padding(.top, 34).padding(.horizontal, 32).padding(.bottom, 16)
+        .padding(.top, 18).padding(.horizontal, 32).padding(.bottom, 12)
     }
 
     func triggerPrimaryAction() {
@@ -680,13 +714,16 @@ struct Launcher: View {
         let changedCount = s.settings.modifiedCount(in: allGraphics)
         let screenEffectChanges = s.settings.modifiedCount(in: screenEffects)
         return Group {
-            if let cfg = s.effectiveConfig {
+            if let cfg = s.effectiveConfig,
+               MemoryFitCard.hasAlert(config: cfg, memoryWarning: s.activeMemoryWarning) {
                 MemoryFitCard(
                     config: cfg,
                     lastPeakRAMGB: s.lastSessionPeakRAMGB,
                     memorySnapshot: s.memorySnapshot,
                     memoryWarning: s.activeMemoryWarning,
                     isMemoryHardBlocked: s.isMemoryHardBlocked,
+                    compact: true,
+                    alertsOnly: true,
                     onSwitchProfile: switchPreset,
                     onOpenAdvanced: { navigate(to: .advanced) }
                 )
@@ -750,7 +787,19 @@ struct Launcher: View {
                 default: EmptyView()
                 }
             }
-            OptionSection(s: s, title: "Display & upscaling", list: display, onlyChanged: onlyChangedGraphics, onInstallFSR: { navigate(to: .system) }, onInstallRedstone: { navigate(to: .system) })
+            OptionSection(s: s, title: "Display & upscaling", list: display, onlyChanged: onlyChangedGraphics, highlighted: highlightDisplayOptions, onInstallFSR: { navigate(to: .system) }, onInstallRedstone: { navigate(to: .system) })
+                .id("graphics-display-controls")
+                .onAppear {
+                    if pendingGraphicsDisplayScroll {
+                        pendingGraphicsDisplayScroll = false
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                scrollProxy.scrollTo("graphics-display-controls", anchor: .top)
+                            }
+                            triggerDisplayHighlight()
+                        }
+                    }
+                }
             OptionSection(s: s, title: "Overlay & HUD", list: overlayOptions, onlyChanged: onlyChangedGraphics)
             OptionSection(s: s, title: "World detail", list: world, onlyChanged: onlyChangedGraphics)
             OptionSection(s: s, title: "Visual polish", list: visualPolish, onlyChanged: onlyChangedGraphics)
@@ -1249,21 +1298,21 @@ struct Launcher: View {
                         }
                     }
                 }
-                VStack(alignment: .leading, spacing: 12) {
-                    if let cfg = s.effectiveConfig {
-                        MemoryFitCard(
-                            config: cfg,
-                            lastPeakRAMGB: s.lastSessionPeakRAMGB,
-                            memorySnapshot: s.memorySnapshot,
-                            memoryWarning: s.activeMemoryWarning,
-                            isMemoryHardBlocked: s.isMemoryHardBlocked,
-                            compact: true,
-                            onSwitchProfile: switchPreset,
-                            onOpenAdvanced: { navigate(to: .advanced) }
-                        )
-                    }
-                    PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom)
+                if let cfg = s.effectiveConfig,
+                   MemoryFitCard.hasAlert(config: cfg, memoryWarning: s.activeMemoryWarning) {
+                    MemoryFitCard(
+                        config: cfg,
+                        lastPeakRAMGB: s.lastSessionPeakRAMGB,
+                        memorySnapshot: s.memorySnapshot,
+                        memoryWarning: s.activeMemoryWarning,
+                        isMemoryHardBlocked: s.isMemoryHardBlocked,
+                        compact: true,
+                        alertsOnly: true,
+                        onSwitchProfile: switchPreset,
+                        onOpenAdvanced: { navigate(to: .advanced) }
+                    )
                 }
+                PresetStrip(s: s, compact: true, onSelectCustom: openGraphicsCustom, onMoreGraphics: openGraphicsDisplay)
                 if s.showsMetalWatchCallout {
                     Panel {
                         VStack(alignment: .leading, spacing: 10) {
@@ -1303,16 +1352,16 @@ struct Launcher: View {
                         }
                     }
                 }
-                OptionSection(s: s, title: "Launch preferences", list: quick)
                 HStack(spacing: 12) {
-                    Toggle("Keep session log in bench-logs", isOn: $s.settings.keepLog).toggleStyle(.switch)
+                    Text("Changes save automatically for your next start.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                     Spacer()
                     if s.settings.values["HAYT_SETTINGS_MENU"] != "0" {
                         Label("Press F10 in game for quick settings", systemImage: "keyboard")
                             .font(.caption).foregroundStyle(spiceGlow)
                     }
                 }
-                Text("Changes save automatically for your next start.").font(.caption).foregroundStyle(.secondary)
                 }
             }
         }
@@ -1627,6 +1676,20 @@ struct Launcher: View {
             OptionSection(s: s, title: "Memory & power overrides", list: advancedMemoryOptions)
             OptionSection(s: s, title: "Optional & experimental switches", list: advancedExperimental)
             OptionSection(s: s, title: "Diagnostics", list: advancedDiagnostics)
+            Panel {
+                Toggle(isOn: $s.settings.keepLog) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Save session log history")
+                            .font(.subheadline.weight(.medium))
+                            .foregroundStyle(.white)
+                        Text("Saves a timestamped log of every play session to bench-logs/ for bug reports (off by default). Hayt already keeps your most recent session automatically.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .toggleStyle(.switch)
+            }
             if s.settings.hardwareRays {
                 Text("Hardware rays controls the replacement pack and tracing settings. Conflicting switches are dimmed.").foregroundStyle(ibad)
             }
@@ -1780,12 +1843,22 @@ private struct PrewarmStatusCard: View {
                         .buttonStyle(SecondaryCapsule())
                     }
                 case .warming(let prog):
+                    let stepInfo = prog?.stepInfo(mode: s.prewarmMode, hasEarlyPipelines: s.prewarmHasEarlyPipelines)
+                        ?? ((s.prewarmMode == "pipelines" || (s.prewarmMode == "auto" && s.prewarmHasEarlyPipelines)) ? (1, 2) : nil)
                     HStack(spacing: 10) {
                         Image(systemName: "cpu")
                             .foregroundStyle(spiceGlow)
                         Text(prog?.stageTitle ?? "Preparing \(s.prewarmModeLabel)")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
+                        if let info = stepInfo {
+                            Text("Step \(info.step) of \(info.total)")
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(spiceGlow)
+                                .padding(.horizontal, 7).padding(.vertical, 2)
+                                .background(spice.opacity(0.14), in: Capsule())
+                                .overlay(Capsule().stroke(spice.opacity(0.32), lineWidth: 0.75))
+                        }
                         Spacer()
                         if let p = prog, p.total > 0 {
                             Text("\(p.pct)%")
