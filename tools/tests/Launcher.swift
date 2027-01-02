@@ -70,11 +70,11 @@ struct LauncherTests {
 
         // 3. ARM64/Mast runtime selection & declarative profile routing
         precondition(settings.wineArm64, "Hayt is ARM64-only")
-        precondition(settings.arm64Translator == "mast")
+        precondition(settings.arm64Translator == nil)
         precondition(settings.selectedProfile == "default")
         precondition(settings.arguments == ["hayt", "run", "--profile", "default", exe.path])
         precondition(settings.environment["HAYT_WINE_ARM64"] == "1")
-        precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == "mast")
+        precondition(settings.environment["HAYT_ARM64_TRANSLATOR"] == nil)
 
         settings.values[wineRuntime.id] = "arm64-crossarch"
         precondition(settings.arm64Translator == "crossarch")
@@ -127,8 +127,8 @@ struct LauncherTests {
         // 5. ARM64 Wine + CrossArchitecture + bridge install detection
         let arm64Cache = temp.appendingPathComponent("arm64-cache")
         precondition(
-            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
-            "Clean machine with neither Mast nor ARM64 Wine must default to mast"
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == (Settings.arm64Supported ? "mast-arm64ec" : "mast"),
+            "Clean machine must set up the default Mast guest"
         )
         precondition(!Settings.arm64Installed(root: repo, cache: arm64Cache))
         let arm64Wine = arm64Cache.appendingPathComponent("target/wine-arm64")
@@ -197,7 +197,21 @@ struct LauncherTests {
         precondition(Settings.mastReady(root: repo, systemFrameworkRoots: []))
         precondition(
             Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, hasDevSigning: false, systemMastRoots: []) == "mast",
-            "Usable Mast must default to mast"
+            "An unversioned Mast installation must use the x86-64 guest"
+        )
+        precondition(!Settings.mastSupportsArm64EC("1.0.40"))
+        precondition(!Settings.mastSupportsArm64EC("dev"))
+        precondition(Settings.mastSupportsArm64EC("1.1.0"))
+        precondition(Settings.mastSupportsArm64EC("1.1.1"))
+        let localVersion = fakeMastHelper.deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/Info.plist")
+        try fm.createDirectory(at: localVersion.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try PropertyListSerialization.data(
+            fromPropertyList: ["CFBundleShortVersionString": "1.1.0"], format: .xml, options: 0
+        ).write(to: localVersion)
+        precondition(
+            Settings.preferredDefaultTranslator(root: repo, cache: arm64Cache, systemMastRoots: []) == (Settings.arm64Supported ? "mast-arm64ec" : "mast"),
+            "Mast 1.1.0 must select the ARM64EC guest on macOS 27+"
         )
 
         let fakeFsrV47 = temp.appendingPathComponent("fsr4-native-macos-v4.7")
@@ -322,23 +336,23 @@ struct LauncherTests {
         let cleanRepo = temp.appendingPathComponent("clean-repo")
         try fm.createDirectory(at: cleanRepo, withIntermediateDirectories: true)
         let oldMastFw = try makeFakeMastApp("OldMast.app", version: "1.0.3")
-        let newMastFw = try makeFakeMastApp("NewMast.app", version: "1.0.40")
+        let newMastFw = try makeFakeMastApp("NewMast.app", version: "1.1.0")
         let noPlistFw = try makeFakeMastApp("NoPlistMast.app", version: nil)
         precondition(Settings.stockMastAppVersion(root: cleanRepo, systemFrameworkRoots: [oldMastFw]) == "1.0.3")
         precondition(Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw]), "stock Mast 1.0.3 must require upgrade")
-        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [newMastFw]), "stock Mast 1.0.40 must not require upgrade")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [newMastFw]), "stock Mast 1.1.0 must not require upgrade")
         precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [noPlistFw]), "missing Info.plist must fail open")
-        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.0.40 alongside older 1.0.3 must satisfy version gate")
+        precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.1.0 alongside older 1.0.3 must satisfy version gate")
         precondition(!Settings.mastNeedsUpgrade(root: repo, systemFrameworkRoots: [oldMastFw]), "local target/mast/mast.framework dev build must bypass stock Mast.app gate")
         let bumpedRepo = temp.appendingPathComponent("bumped-repo")
         try fm.createDirectory(at: bumpedRepo.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
-        try "#!/bin/zsh\nMAST_VERSION=\"1.0.45\"\n".write(
+        try "#!/bin/zsh\nMAST_VERSION=\"1.1.1\"\n".write(
             to: bumpedRepo.appendingPathComponent("tools/macos/install-mast.sh"),
             atomically: true,
             encoding: .utf8
         )
-        precondition(Settings.readPinnedMastVersion(root: bumpedRepo) == "1.0.45", "pinned Mast version must be read dynamically from install-mast.sh")
-        precondition(Settings.mastNeedsUpgrade(root: bumpedRepo, systemFrameworkRoots: [newMastFw]), "1.0.40 must require upgrade when install-mast.sh bumps MAST_VERSION to 1.0.45")
+        precondition(Settings.readPinnedMastVersion(root: bumpedRepo) == "1.1.1", "pinned Mast version must be read dynamically from install-mast.sh")
+        precondition(Settings.mastNeedsUpgrade(root: bumpedRepo, systemFrameworkRoots: [newMastFw]), "1.1.0 must require upgrade when install-mast.sh bumps MAST_VERSION to 1.1.1")
 
         // 5c. /Applications/Hayt.app symlink & moved-copy root resolution
         let fakeRoot = temp.appendingPathComponent("HaytRoot")
@@ -736,15 +750,16 @@ struct LauncherTests {
         }
         pwSet.values["HAYT_PREWARM"] = nil
         pwSet.values[runProfile.id] = "seriesx-1440p-rt"
+        let prewarmRuntime = Settings.arm64Supported ? "mast-arm64ec" : "mast"
         let autoProc = pwSet.autoPrewarmProcess(root: repo, backgroundJobs: 6)
-        precondition(autoProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--jobs", "6", "--runtime", "mast", exe.path])
+        precondition(autoProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--jobs", "6", "--runtime", prewarmRuntime, exe.path])
         precondition(autoProc.environment?["HAYT_PREWARM"] == "auto")
         let fullProc = pwSet.autoPrewarmProcess(root: repo, backgroundJobs: nil)
-        precondition(fullProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--runtime", "mast", exe.path])
+        precondition(fullProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "auto", "--runtime", prewarmRuntime, exe.path])
         let pipeProc = pwSet.prewarmProcess(root: repo, mode: "pipelines", backgroundJobs: nil)
-        precondition(pipeProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "pipelines", "--runtime", "mast", exe.path])
+        precondition(pipeProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "pipelines", "--runtime", prewarmRuntime, exe.path])
         let recentProc = pwSet.prewarmProcess(root: repo, mode: "recent", backgroundJobs: 4)
-        precondition(recentProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "recent", "--jobs", "4", "--runtime", "mast", exe.path])
+        precondition(recentProc.arguments == ["prewarm", "--profile", "seriesx-1440p-rt", "--mode", "recent", "--jobs", "4", "--runtime", prewarmRuntime, exe.path])
 
         if RunConfigBridge.cliBinary(root: cwd) != nil {
             let baseCfg = RunConfigBridge.resolve(root: cwd, profile: "seriesx-1440p-rt", overrides: ["HAYT_OUTPUT": "1920x1080"])

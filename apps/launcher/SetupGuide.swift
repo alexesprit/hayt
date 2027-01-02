@@ -655,9 +655,7 @@ struct SetupGuide: View {
                 }
                 row("Hayt Metal & native ARM64 Mast bridges", s.mastBridgesInstalled)
                 if s.mastArm64EC {
-                    row("ARM64EC guest built (experimental)", s.arm64ECGuestBuilt)
-                    Text("Mast 1.0.40 can crash during fault tracking with the experimental ARM64EC guest.")
-                        .font(.callout).foregroundStyle(.secondary)
+                    row("ARM64EC guest built", s.arm64ECGuestBuilt)
                 }
                 if needsUpgrade {
                     Text("Installed Mast.app is an older version. Upgrade to Mast \(Settings.recommendedMastVersion)+ for the latest compatibility and performance improvements.")

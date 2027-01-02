@@ -45,6 +45,10 @@ printf 'native metal cache=%s\n' "${HAYT_METAL_CACHE-}"
 printf 'native action=%s\n' "$3"
 "#,
         );
+        write_file(
+            &repo.join("target/mast/mast.framework/Versions/Current/Resources/Info.plist"),
+            "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>1.1.0</string></dict></plist>",
+        );
         write_script(
             &repo.join("target/mast/mast.framework/Versions/Current/Helpers/mast"),
             r#"#!/bin/sh

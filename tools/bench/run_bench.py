@@ -17,6 +17,7 @@ import json
 import math
 import os
 import platform
+import plistlib
 import re
 import shutil
 import signal
@@ -643,7 +644,9 @@ def extract_hayt_manifest(log_path: Path) -> str | None:
 
 
 def resolve_runtime(requested: str, repo: Path, *, probe_system: bool = True) -> str:
-    """Use the experimental Mast guest only when explicitly selected."""
+    """Match Hayt's automatic Mast guest selection."""
+    if requested == "mast":
+        return "arm64-mast"
     if requested == "mast-arm64ec":
         return "arm64-mast-arm64ec"
     if requested != "auto":
@@ -674,16 +677,30 @@ def resolve_runtime(requested: str, repo: Path, *, probe_system: bool = True) ->
                         return str(rt)
             except (OSError, subprocess.SubprocessError, json.JSONDecodeError):
                 pass
-    if (repo / "target/mast/mast.framework/Versions/Current/Helpers/mast").is_file():
-        return "arm64-mast"
+    local_mast = repo / "target/mast/mast.framework"
+    if any((local_mast / path).is_file() for path in ("Versions/Current/Helpers/mast", "Helpers/mast")):
+        version = mast_plist_version(local_mast / "Resources/Info.plist") or mast_plist_version(
+            local_mast / "Versions/Current/Resources/Info.plist"
+        )
+        return "arm64-mast-arm64ec" if version >= (1, 1, 0) else "arm64-mast"
     if probe_system and platform.system() == "Darwin":
-        for app_fw in (
-            Path("/Applications/Mast.app/Contents/Frameworks/mast.framework"),
-            Path.home() / "Applications/Mast.app/Contents/Frameworks/mast.framework",
-        ):
-            if app_fw.is_dir():
-                return "arm64-mast"
+        apps = (Path("/Applications/Mast.app"), Path.home() / "Applications/Mast.app")
+        installed = [app for app in apps if (app / "Contents/Frameworks/mast.framework").is_dir()]
+        if installed:
+            newest = max(mast_plist_version(app / "Contents/Info.plist") for app in installed)
+            return "arm64-mast-arm64ec" if newest >= (1, 1, 0) else "arm64-mast"
     return "arm64-crossarch"
+
+
+def mast_plist_version(path: Path) -> tuple[int, ...]:
+    try:
+        version = plistlib.loads(path.read_bytes()).get("CFBundleShortVersionString", "")
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return ()
+    if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+)*", version):
+        return ()
+    parts = tuple(int(part) for part in version.split("."))
+    return parts + (0,) * (3 - len(parts))
 
 
 def lock_without_own_versions(lock_text: str) -> str:
@@ -2056,7 +2073,7 @@ def main() -> int:
     ap.add_argument("--out-dir", type=Path, help="Explicit output directory for logs and markers")
     ap.add_argument(
         "--runtime",
-        choices=("auto", *MAST_RUNTIMES, "mast-arm64ec", "arm64-crossarch", "arm64-fex"),
+        choices=("auto", *MAST_RUNTIMES, "mast", "mast-arm64ec", "arm64-crossarch", "arm64-fex"),
         default="auto",
         help="Runtime selection (default: auto, matching hayt doctor)",
     )

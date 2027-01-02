@@ -30,7 +30,7 @@ Every run resolves settings in deterministic order (later layers override earlie
 | **Hardware-adaptive `default` profile** | Apple 7–8 or `<= 18 GB` → Series S without rays (`720p` fanless, `1080p` active; crowd/traffic/draw `0.3/0.3/0.5`, or `0.4/0.4/0.6` on active 16–18 GB Apple 9+); fanless Air `>= 24 GB` → Series S `720p` (rays & `0.5/0.5/0.7` on Apple 10+, no rays & `0.4/0.4/0.6` on Apple 9); all fanless Airs (16 / 24 / 32 GB) also default to `50%` (`performance`) render scale, `20 FPS` native cap (`40 FPS` displayed with 2× FG), and Redstone `ane-worker` on Apple 9+; active Base / Apple 9 Pro `>= 24 GB` → Series S `1080p` HW RT (`0.5/0.5/0.7`); active Apple 10+ Pro `24 GB` → Series X `1080p` HW RT (`0.5/0.5/0.7`); active Apple 9+ Max/Ultra `>= 32 GB` or Apple 10+ Pro `>= 36 GB` → Series X `1440p` + Virtual 4K UI + HW RT (`1.0/1.0/1.0`). |
 | **macOS 15 (< 26)** | Coded fallback disables `HAYT_METAL4_CMD=0`, `HAYT_MTL4_FX=0`, and `HAYT_METALFX_FG=0` (`macos-pre26-no-mtl4`). |
 | **macOS 26** | Coded fallback forces `HAYT_METAL_MTL4_COMPILER=0` (`macos26-mtl4-compiler-crash`) while keeping Metal 4 command queues active. |
-| **macOS 27+** | Full Metal 4 command queues and compiler, Native ARM64 Wine 12 (`arm64-crossarch` / `arm64-fex`), and external Mast Framework (`arm64-mast` or opt-in `arm64-mast-arm64ec`). |
+| **macOS 27+** | Full Metal 4 command queues and compiler, Native ARM64 Wine 12 (`arm64-crossarch` / `arm64-fex`), and external Mast Framework (`arm64-mast-arm64ec` by default with Mast 1.1.0+, with `arm64-mast` available for x86-64). |
 
 ## Startup Manifest & Reproducibility Hashes
 

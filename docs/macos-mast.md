@@ -1,21 +1,19 @@
 # Running Hayt on Mast Framework
 
-Hayt runs its Windows guest (`hayt-rt.exe`) under the external **Mast Framework** on Apple Silicon with macOS 27+. Automatic selection and `--runtime mast` use the x86-64 guest. Selecting ARM64EC changes the Hayt executable. Mast still runs x86-64 title code and both guests use the same Metal and native MBI plugins.
+Hayt runs its Windows guest (`hayt-rt.exe`) under the external **Mast Framework** on Apple Silicon with macOS 27+. Automatic selection uses the ARM64EC guest with Mast 1.1.0 or later. Older Mast installations use the x86-64 guest. Mast runs x86-64 title code with either guest, and both use the same Metal and native MBI plugins.
 
-## Experimental ARM64EC guest
-
-**Use Mast 1.0.40 or later for ARM64EC.** Mast 1.0.40 fixes Rust/MSVC startup, but concurrent page protection changes during fault tracking can still crash the guest. Keep the default x86-64 guest for regular play.
+## Guest selection
 
 ```sh
-./setup.sh --mast-arm64ec
-./target/release/hayt doctor --runtime mast-arm64ec
-./target/release/hayt config --effective --host runtime=mast-arm64ec
-./target/release/hayt run --runtime mast-arm64ec --dry-run /path/to/title.exe
+./setup.sh
+./target/release/hayt doctor
+./target/release/hayt config --effective
+./target/release/hayt run --dry-run /path/to/title.exe
 ```
 
-Setup builds the standard Mast installation and the default x86-64 guest, then adds the ARM64EC Rust target, LLVM-MinGW and Microsoft SDK libraries. No Wine installation or prefix is required. With those tools already installed, `cargo build --locked --release --target arm64ec-pc-windows-msvc -p hayt-runtime` builds the same guest used by CrossArch and FEX.
+Default setup builds both guests and installs the ARM64EC Rust target, LLVM-MinGW and Microsoft SDK libraries. The ARM64EC build is shared with CrossArch and FEX. For an x86-64-only Mast installation, use `./setup.sh --mast`.
 
-Select **Mast ARM64EC (experimental)** in the launcher, pass `--runtime mast-arm64ec` to `run` or `prewarm`, or set `HAYT_ARM64_TRANSLATOR=mast-arm64ec`. The manifest identifies it as `arm64-mast-arm64ec`. Setup alone leaves the default unchanged. To switch back, select **Mast Framework (x86-64, recommended)** or pass `--runtime mast`. Hayt does not retry a failed launch with a different executable.
+To choose a guest explicitly, select **Mast ARM64EC** or **Mast x86-64** in the launcher, or pass `--runtime mast-arm64ec` or `--runtime mast` to `run` or `prewarm`. ARM64EC requires Mast 1.1.0 or later, which fixes an ARM64EC fault-tracking race. The manifest identifies this guest as `arm64-mast-arm64ec`.
 
 The ARM64EC guest uses the standard Rust/MSVC entry point. Under Mast, Hayt checks whether mimalloc still needs initialization before starting workers. It supplies thread cleanup only when it had to initialize mimalloc itself.
 
@@ -39,10 +37,10 @@ Starting in Mast `1.0.3+`, upstream ships dedicated `mast-host-own-game.app` / `
 
 Hayt handles this automatically with zero manual configuration:
 
-- `./setup.sh` and `./setup.sh --mast` install the standard Mast configuration with the `x86_64-pc-windows-gnullvm` guest. The launcher builds with Command Line Tools alone.
-- **Automatic Mast `1.0.40+` detection & fast upgrades:** `setup.sh`, `hayt-core::run_config`, `hayt doctor`, and `Hayt.app` detect `com.apple.security.cs.disable-library-validation` automatically so stock `Mast.app` runs with zero signing required. If an older Mast build is installed, `Hayt.app` prompts to upgrade and `./target/release/hayt install mast` (or `tools/macos/install-mast.sh --upgrade-mast-only`) upgrades `Mast.app` in place without rebuilding bridges or touching saves.
+- `./setup.sh` installs Mast and both guests. Use `./setup.sh --mast` to build only the x86-64 guest. The launcher builds with Command Line Tools alone.
+- **Automatic Mast `1.1.0+` detection & fast upgrades:** `setup.sh`, `hayt-core::run_config`, `hayt doctor`, and `Hayt.app` detect `com.apple.security.cs.disable-library-validation` automatically so stock `Mast.app` runs with zero signing required. If an older Mast build is installed, `Hayt.app` prompts to upgrade and `./target/release/hayt install mast` (or `tools/macos/install-mast.sh --upgrade-mast-only`) upgrades `Mast.app` in place without rebuilding bridges or touching saves.
 - **Automatic Team ID bridge signing & yield default:** When running against a Team-ID-signed local `target/mast/mast.framework`, `tools/macos/build-metal-bridge.sh`, `tools/macos/build-mast-native.sh`, and `hayt-cli` automatically sign Mast bridge libraries to match the installed framework's `TeamIdentifier` (and re-sign stale ad-hoc binaries automatically on launch). `hayt-cli` also defaults `PTHREAD_YIELD_TO_ZERO=0` on launch to avoid macOS `sched_yield()` `DEPRESSPRI` stalls.
-- **Manual installer:** Run `./tools/macos/install-mast.sh` directly to install/verify `Mast.app` `1.0.40+`, install minimal Homebrew dependencies (`rustup`, `llvm`, `lld`, `mingw-w64`), build the Mast bridges (no `llvm-mingw` required), set up **FSR 4 v5.3** and **AMD Redstone** (non-fatal fallback to MetalFX if offline), build `x86_64` `hayt-rt.exe`, compile `hayt`, and link `/Applications/Hayt.app`.
+- **Manual installer:** Run `./tools/macos/install-mast.sh` directly to install/verify `Mast.app` `1.1.0+`, install minimal Homebrew dependencies (`rustup`, `llvm`, `lld`, `mingw-w64`), build the Mast bridges (no `llvm-mingw` required), set up **FSR 4 v5.3** and **AMD Redstone** (non-fatal fallback to MetalFX if offline), build `x86_64` `hayt-rt.exe`, compile `hayt`, and link `/Applications/Hayt.app`.
 
 ## Verify & Launch
 

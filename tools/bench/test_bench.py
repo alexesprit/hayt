@@ -623,6 +623,7 @@ log_lines = [
                 # Explicit runtime passes straight through.
                 self.assertEqual(run_bench.resolve_runtime("arm64-fex", repo, probe_system=False), "arm64-fex")
                 self.assertEqual(run_bench.resolve_runtime("arm64-mast", repo, probe_system=False), "arm64-mast")
+                self.assertEqual(run_bench.resolve_runtime("mast", repo, probe_system=False), "arm64-mast")
                 # Without env, CLI, or Mast helper, falls back to arm64-crossarch when system probe is disabled.
                 self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), "arm64-crossarch")
                 # Local target/mast helper selects arm64-mast.
@@ -630,6 +631,13 @@ log_lines = [
                 mast_bin.parent.mkdir(parents=True)
                 mast_bin.write_bytes(b"")
                 self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), "arm64-mast")
+                plist = mast_bin.parent.parent / "Resources/Info.plist"
+                plist.parent.mkdir()
+                plist.write_text(
+                    '<?xml version="1.0"?><plist version="1.0"><dict>'
+                    '<key>CFBundleShortVersionString</key><string>1.1.0</string></dict></plist>'
+                )
+                self.assertEqual(run_bench.resolve_runtime("auto", repo, probe_system=False), "arm64-mast-arm64ec")
                 # HAYT_ARM64_TRANSLATOR overrides auto detection.
                 for val, expected in (("fex", "arm64-fex"), ("crossarch", "arm64-crossarch"),
                                       ("mast", "arm64-mast"), ("mast-arm64ec", "arm64-mast-arm64ec")):

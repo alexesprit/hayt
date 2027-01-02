@@ -28,9 +28,9 @@ while (( $# > 0 )); do
     --all) setup_mode="all" ;;
     -h|--help)
       print "Usage: ./setup.sh [--auto | --mast | --mast-arm64ec | --wine | --all]"
-      print "  --auto  (default) Auto-install official signed Mast Framework 1.0.40+, bridges, runtime & CLI (~2 min, zero signing)"
-      print "  --mast  Auto-install signed Mast Framework, bridges, runtime & CLI (~2 min)"
-      print "  --mast-arm64ec  Mast setup plus experimental ARM64EC guest (requires Mast 1.0.40 or later)"
+      print "  --auto  (default) Install signed Mast Framework 1.1.0+, bridges, guests & CLI"
+      print "  --mast  Install signed Mast Framework, bridges, x86-64 guest & CLI"
+      print "  --mast-arm64ec  Install both Mast guests on macOS 27 or later"
       print "  --wine  Build optional Native ARM64 Wine 12 + CrossArch/FEX runtime (~20 min)"
       print "  --all   Install Mast Framework and also build Native ARM64 Wine 12"
       exit 0
@@ -40,13 +40,20 @@ while (( $# > 0 )); do
   shift
 done
 
+macos_major="${$(sw_vers -productVersion)%%.*}"
 if [[ $setup_mode == auto ]]; then
-  say "auto-installing official signed Mast Framework 1.0.40+ (zero signing required; pass --wine for Native ARM64 Wine)"
-  setup_mode="mast"
+  if (( macos_major >= 27 )); then
+    setup_mode="mast-arm64ec"
+  else
+    setup_mode="mast"
+  fi
 fi
 
 if [[ $setup_mode == mast ]]; then
   exec "$ROOT/tools/macos/install-mast.sh"
+fi
+if [[ $setup_mode == mast-arm64ec ]] && (( macos_major < 27 )); then
+  die "Mast ARM64EC requires macOS 27 or newer. Use --mast to build the x86-64 guest."
 fi
 if [[ $setup_mode == all || $setup_mode == mast-arm64ec ]]; then
   "$ROOT/tools/macos/install-mast.sh"
@@ -54,7 +61,6 @@ fi
 
 # 1. Machine and OS checks.
 [[ $(uname -m) == arm64 ]] || die "this needs an Apple Silicon Mac (M1 or newer)"
-macos_major="${$(sw_vers -productVersion)%%.*}"
 if (( macos_major < 27 )); then
   die "Hayt requires macOS 27 or newer for Native ARM64 Wine (Apple's cross-architecture-support entitlement)."
 fi
@@ -139,10 +145,9 @@ say "checking Microsoft ARM64EC SDK import libraries"
 "$ROOT/tools/macos/fetch-arm64ec-sdk.sh"
 
 if [[ $setup_mode == mast-arm64ec ]]; then
-  say "building experimental ARM64EC guest for Mast"
+  say "building ARM64EC guest for Mast"
   cargo build --locked --release --target arm64ec-pc-windows-msvc -p hayt-runtime
-  warn "The experimental ARM64EC guest can crash during fault tracking on Mast 1.0.40."
-  print "Inspect with ./target/release/hayt doctor --runtime mast-arm64ec"
+  print "Inspect with ./target/release/hayt doctor"
   exit 0
 fi
 

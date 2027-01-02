@@ -41,7 +41,7 @@ struct InstallState: Equatable, Sendable {
         let mastInstalled = Settings.mastInstalled(root: root)
         let mastExternalBridgesOK = Settings.mastSupportsExternalBridges(root: root)
         let mastBridgesInstalled = Settings.mastBridgesInstalled(root: root)
-        let mastInstalledVersion = mastInstalled ? Settings.stockMastAppVersion(root: root) : nil
+        let mastInstalledVersion = mastInstalled ? Settings.stockMastAppVersion(root: root, includeOverrides: true) : nil
         let mastNeedsUpgrade = mastInstalled && Settings.mastNeedsUpgrade(root: root)
         let arm64Installed = Settings.arm64Installed(root: root)
         let arm64CrossArch = Settings.arm64CrossArchInstalled(root: root)
@@ -52,11 +52,7 @@ struct InstallState: Equatable, Sendable {
         let fsrReducedGrid = Settings.fsrReducedGrid(root: root)
         let redstoneInstalled = Settings.redstoneInstalled()
         let inApplications = Settings.isLinkedInApplications(root: root)
-        let preferredTranslator: String = {
-            if mastExternalBridgesOK { return "mast" }
-            if arm64Installed { return (arm64CrossArch && !arm64LegacyLoader) ? "crossarch" : "fex" }
-            return "mast"
-        }()
+        let preferredTranslator = Settings.preferredDefaultTranslator(root: root)
         return InstallState(
             hasSource: hasSource,
             hasCli: hasCli,
@@ -117,13 +113,7 @@ final class Session: ObservableObject {
     private var memoryRefreshTimer: Timer?
 
     var activeTranslator: String {
-        switch settings.values[wineRuntime.id] {
-        case "arm64-mast": return "mast"
-        case "arm64-mast-arm64ec": return "mast-arm64ec"
-        case "arm64-crossarch": return "crossarch"
-        case "arm64-fex": return "fex"
-        default: return installState.preferredTranslator
-        }
+        settings.arm64Translator ?? installState.preferredTranslator
     }
 
     var mastArm64EC: Bool { activeTranslator == "mast-arm64ec" }
@@ -1118,7 +1108,7 @@ final class Session: ObservableObject {
                 ("Compatible Mast version (\(Settings.recommendedMastVersion)+)", installState.mastExternalBridgesOK),
                 ("Hayt Metal graphics support", installState.mastBridgesInstalled),
             ]
-            if mastArm64EC { checks.append(("ARM64EC guest (experimental)", arm64ECGuestBuilt)) }
+            if mastArm64EC { checks.append(("ARM64EC guest", arm64ECGuestBuilt)) }
             return checks
         }
         return [
@@ -1134,8 +1124,13 @@ final class Session: ObservableObject {
     var mastBridgesInstalled: Bool { installState.mastBridgesInstalled }
     var mastInstalledVersion: String? { installState.mastInstalledVersion }
     var mastNeedsUpgrade: Bool { installState.mastNeedsUpgrade }
-    var mastUpgradeBlocksPlay: Bool { usesMast && installState.mastNeedsUpgrade }
-    var mastReady: Bool { installState.mastReady && !installState.mastNeedsUpgrade && (!mastArm64EC || arm64ECGuestBuilt) }
+    var mastUpgradeBlocksPlay: Bool {
+        guard usesMast, let version = mastInstalledVersion else {
+            return mastArm64EC && mastInstalled
+        }
+        return mastArm64EC ? !Settings.mastSupportsArm64EC(version) : Settings.mastVersionLessThan(version, "1.0.40")
+    }
+    var mastReady: Bool { installState.mastReady && !mastUpgradeBlocksPlay && (!mastArm64EC || arm64ECGuestBuilt) }
     var arm64Installed: Bool { installState.arm64Installed }
     var arm64CrossArch: Bool { installState.arm64CrossArch }
     var arm64LegacyLoader: Bool { installState.arm64LegacyLoader }
@@ -1755,9 +1750,8 @@ final class Session: ObservableObject {
 
     func setup() {
         guard !running && !isPgoBuilding else { return }
-        if mastArm64EC { installMast(); return }
-        let kind: SetupKind = usesMast ? .mast : .arm64
-        run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: kind)
+        if usesMast { installMast(); return }
+        run(Settings.setupProcess(root: root, dmg: dmg), setup: true, setupKind: .arm64)
     }
 
     /// Automatic Mast Framework + bridge + runtime installer (Play / System page).
@@ -1766,7 +1760,7 @@ final class Session: ObservableObject {
         run(Settings.mastSetupProcess(root: root, arm64ec: mastArm64EC), setup: true, setupKind: .mast)
     }
 
-    /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on Mast < 1.0.40.
+    /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on an older Mast release.
     func upgradeMast() {
         guard !running && !isPgoBuilding else { return }
         run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
