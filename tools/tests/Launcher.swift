@@ -334,12 +334,19 @@ struct LauncherTests {
             return fw.path
         }
         let cleanRepo = temp.appendingPathComponent("clean-repo")
-        try fm.createDirectory(at: cleanRepo, withIntermediateDirectories: true)
+        try fm.createDirectory(at: cleanRepo.appendingPathComponent("tools/macos"), withIntermediateDirectories: true)
+        try "#!/bin/zsh\nMAST_VERSION=\"1.1.0\"\n".write(
+            to: cleanRepo.appendingPathComponent("tools/macos/install-mast.sh"),
+            atomically: true,
+            encoding: .utf8
+        )
         let oldMastFw = try makeFakeMastApp("OldMast.app", version: "1.0.3")
+        let prevMastFw = try makeFakeMastApp("PrevMast.app", version: "1.0.40")
         let newMastFw = try makeFakeMastApp("NewMast.app", version: "1.1.0")
         let noPlistFw = try makeFakeMastApp("NoPlistMast.app", version: nil)
         precondition(Settings.stockMastAppVersion(root: cleanRepo, systemFrameworkRoots: [oldMastFw]) == "1.0.3")
         precondition(Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw]), "stock Mast 1.0.3 must require upgrade")
+        precondition(Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [prevMastFw]), "stock Mast 1.0.40 must require upgrade when pinned version is 1.1.0")
         precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [newMastFw]), "stock Mast 1.1.0 must not require upgrade")
         precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [noPlistFw]), "missing Info.plist must fail open")
         precondition(!Settings.mastNeedsUpgrade(root: cleanRepo, systemFrameworkRoots: [oldMastFw, newMastFw]), "newer Mast 1.1.0 alongside older 1.0.3 must satisfy version gate")

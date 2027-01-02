@@ -1330,7 +1330,9 @@ struct Launcher: View {
                                 if confirmPlayMastUpgrade {
                                     InlineSetupConfirmation(
                                         title: "Upgrade Mast to \(Settings.recommendedMastVersion)?",
-                                        message: "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Quit the game first.",
+                                        message: s.mastFastUpgradeOnly
+                                            ? "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Quit the game first."
+                                            : "This runs ./setup.sh --mast-arm64ec from \(root.path). It upgrades Mast.app to \(Settings.recommendedMastVersion), installs ARM64EC build tools (LLVM-MinGW and the ARM64EC SDK), and builds the ARM64EC guest in one pass without touching your saves or shader cache. Quit the game first and keep Hayt open.",
                                         confirmLabel: "Upgrade Mast",
                                         onCancel: { confirmPlayMastUpgrade = false },
                                         onConfirm: {

@@ -3650,11 +3650,11 @@ fn main() -> Result<ExitCode> {
                 && resolved.host.runtime.is_mast()
                 && let Some(mast_fw) = find_mast_framework(&repo_root)
                 && let Some(old_ver) = stock_mast_upgrade_needed(&repo_root, &mast_fw)
-                && version_is_newer("1.0.40", &old_ver)
                 && std::env::var("HAYT_ALLOW_OLD_MAST").as_deref() != Ok("1")
             {
+                let wanted = recommended_mast_version(&repo_root);
                 bail!(
-                    "installed Mast.app (v{old_ver}) is older than 1.0.40; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
+                    "installed Mast.app (v{old_ver}) is older than {wanted}; run `./target/release/hayt install mast` to upgrade (or set HAYT_ALLOW_OLD_MAST=1 to override)"
                 );
             }
             if !dry_run && resolved.host.runtime == WineRuntime::Arm64MastEc {

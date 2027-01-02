@@ -27,7 +27,7 @@ The CLI inspects the selected executable to locate its Mast container for saves 
 - **Native ARM64 helper bridge:** `tools/macos/build-mast-native.sh` builds `crates/hayt-mast-bridge` (`libhayt_native_mast.dylib`), accelerating hot pure-Rust operations (zlib inflate, BCPack decode, hashing, texture walks, DSP convolution, XMA decode) directly in shared guest memory.
 - **In-process native calls:** When running under Mast (`HAYT_MAST=1`), `hayt-metal-bridge` calls `hayt_metal_call(code, args)` directly on the same thread instead of going through `ntdll!__wine_unix_call`.
 - **Direct-AIR 2.7:** Shaders compile directly from SSA IR to Apple AIR 2.7 (`MTLB` v2.8) with no MSC or GPTK dependency.
-- The HUD shows `MAST` or `MAST EC`. Toggle it with `F9` or from the `F10` menu.
+- The F9 HUD hides the default Mast runtime badge (showing `CROSSARCH` or `FEX` only for optional Wine runtimes). Toggle it with `F9` or from the `F10` menu.
 
 ## Signing & Automatic Detection
 

@@ -3813,7 +3813,6 @@ extension Settings {
         let rtShort: String
         if rtRaw.contains("crossarch") { rtShort = "CrossArch" }
         else if rtRaw.contains("fex") { rtShort = "FEX" }
-        else if rtRaw.hasSuffix("mast-arm64ec") { rtShort = "Mast ARM64EC" }
         else { rtShort = "Mast" }
         var parts = [presetLabel, outText, rayText, upText, fgText]
         if fpsCapUncapped {

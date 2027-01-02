@@ -1124,11 +1124,25 @@ final class Session: ObservableObject {
     var mastBridgesInstalled: Bool { installState.mastBridgesInstalled }
     var mastInstalledVersion: String? { installState.mastInstalledVersion }
     var mastNeedsUpgrade: Bool { installState.mastNeedsUpgrade }
+    /// Whether upgrading Mast to the recommended release will default to the ARM64EC guest.
+    var willUseMastArm64EC: Bool {
+        mastArm64EC || (settings.arm64Translator == nil && Settings.arm64Supported)
+    }
+
+    /// True only when upgrading Mast.app alone leaves the active guest ready to play.
+    var mastFastUpgradeOnly: Bool {
+        (!willUseMastArm64EC || arm64ECGuestBuilt)
+            && mastInstalled && mastExternalBridgesOK && mastBridgesInstalled && mastNeedsUpgrade
+    }
+
     var mastUpgradeBlocksPlay: Bool {
-        guard usesMast, let version = mastInstalledVersion else {
-            return mastArm64EC && mastInstalled
+        guard usesMast else { return false }
+        if installState.mastNeedsUpgrade { return true }
+        if mastArm64EC && mastInstalled {
+            guard let version = mastInstalledVersion else { return true }
+            return !Settings.mastSupportsArm64EC(version)
         }
-        return mastArm64EC ? !Settings.mastSupportsArm64EC(version) : Settings.mastVersionLessThan(version, "1.0.40")
+        return false
     }
     var mastReady: Bool { installState.mastReady && !mastUpgradeBlocksPlay && (!mastArm64EC || arm64ECGuestBuilt) }
     var arm64Installed: Bool { installState.arm64Installed }
@@ -1760,10 +1774,15 @@ final class Session: ObservableObject {
         run(Settings.mastSetupProcess(root: root, arm64ec: mastArm64EC), setup: true, setupKind: .mast)
     }
 
-    /// Fast stock Mast.app upgrade (`--upgrade-mast-only`) for existing users on an older Mast release.
+    /// Upgrades stock Mast.app in one pass: fast `--upgrade-mast-only` when the
+    /// active guest is already built, otherwise `./setup.sh --mast-arm64ec`.
     func upgradeMast() {
         guard !running && !isPgoBuilding else { return }
-        run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
+        if willUseMastArm64EC && !arm64ECGuestBuilt {
+            run(Settings.mastSetupProcess(root: root, arm64ec: true), setup: true, setupKind: .mast)
+        } else {
+            run(Settings.mastUpgradeProcess(root: root), setup: true, setupKind: .mast)
+        }
     }
 
     var fsrInstalled: Bool { installState.fsrInstalled }

@@ -623,7 +623,7 @@ struct SetupGuide: View {
     /// Recommended Mast Framework runtime: auto-installed signed upstream Mast + native Hayt bridges.
     @ViewBuilder var mast: some View {
         let ready = s.mastReady
-        let fastUpgradeOnly = (!s.mastArm64EC || s.arm64ECGuestBuilt) && s.mastInstalled && s.mastExternalBridgesOK && s.mastBridgesInstalled && s.mastNeedsUpgrade
+        let fastUpgradeOnly = s.mastFastUpgradeOnly
         let needsUpgrade = s.mastInstalled && ((!s.mastExternalBridgesOK && arm64Info?.signingMatch == nil) || s.mastNeedsUpgrade)
         Panel {
             HStack {
@@ -671,13 +671,13 @@ struct SetupGuide: View {
                         title: ready ? "Reinstall Mast Framework?" : (fastUpgradeOnly ? "Upgrade Mast to \(Settings.recommendedMastVersion)?" : "Install Mast Framework?"),
                         message: fastUpgradeOnly
                             ? "This runs tools/macos/install-mast.sh --upgrade-mast-only from \(root.path). It downloads and verifies official signed Mast.app \(Settings.recommendedMastVersion) (about 5 seconds, no Homebrew or Xcode required) without touching your saves or shader cache. Keep Hayt open."
-                            : s.mastArm64EC ? mastArm64ECSetupMessage
+                            : (s.willUseMastArm64EC && needsUpgrade) || s.mastArm64EC ? mastArm64ECSetupMessage
                             : "This runs ./setup.sh --mast from \(root.path). It verifies and installs official signed Mast.app \(Settings.recommendedMastVersion)+, installs minimal Homebrew build tools (rustup, llvm, lld, mingw-w64), builds Hayt’s Mast bridges and x86_64 runtime, and compiles the hayt CLI. Keep Hayt open.",
                         confirmLabel: ready ? "Run installer" : (fastUpgradeOnly ? "Upgrade Mast" : "Install"),
                         onCancel: { confirmMast = false },
                         onConfirm: {
                             confirmMast = false
-                            if fastUpgradeOnly {
+                            if needsUpgrade && (fastUpgradeOnly || s.willUseMastArm64EC) {
                                 s.upgradeMast()
                             } else {
                                 s.installMast()
