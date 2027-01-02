@@ -2529,11 +2529,26 @@ impl Recording {
             samples,
             layers,
         );
+        self.begin_pass_tracking(&color_track, depth_track, layers);
+        self.pass = Some(key);
+        self.pass_kept = !targetless;
+        self.pass_wires.clear();
+        self.reset_pass_state();
+        true
+    }
+
+    fn begin_pass_tracking(
+        &mut self,
+        color_track: &[Option<(Handle, u16, u16)>],
+        depth_track: Option<(Handle, u16, u16, bool)>,
+        layers: u32,
+    ) {
+        // QueryBegin changes last_op_index. Store actions belong to the pass.
+        let op = self.current.stream.last_op_index();
         if let Some((heap_buf, idx)) = self.active_occlusion {
             self.current.stream.query_begin(heap_buf, idx);
         }
         if tbdr_dontcare_on() {
-            let op = self.current.stream.last_op_index();
             for (i, track) in color_track.iter().take(8).enumerate() {
                 if let Some(&(backing, lvl, orig_slice)) = track.as_ref()
                     && backing != 0
@@ -2571,11 +2586,6 @@ impl Recording {
                 }
             }
         }
-        self.pass = Some(key);
-        self.pass_kept = !targetless;
-        self.pass_wires.clear();
-        self.reset_pass_state();
-        true
     }
 
     /// Records the draw's state and arguments; false if it cannot draw.
@@ -7363,6 +7373,28 @@ mod tests {
                 h.join().unwrap();
             }
         });
+    }
+
+    #[test]
+    fn resumed_query_keeps_store_patches_in_the_pass() {
+        let pass = |stream: &mut Stream, store| {
+            let color = Attachment { texture: 1, load: 1, store, ..Default::default() };
+            let depth = Attachment { texture: 2, ..color };
+            stream.pass(&[(color, [0.0; 4])], Some((depth, 0.5)), Some((depth, 3)), (16, 16), 1, 1);
+        };
+        let mut r = Recording::default();
+        r.active_occlusion = Some((99, 7));
+        pass(&mut r.current.stream, 0);
+        r.begin_pass_tracking(&[Some((1, 0, 0))], Some((2, 0, 0, true)), 1);
+        r.current.stream.render_pipeline(5, 6);
+        r.kill_live_writes(1, SubresRange::single(0, 0, 1, ASPECT_COLOR), false, None);
+        r.kill_live_writes(2, SubresRange::single(0, 0, 1, ASPECT_DEPTH | ASPECT_STENCIL), false, None);
+
+        let mut expected = Stream::default();
+        pass(&mut expected, 1);
+        expected.query_begin(99, 7);
+        expected.render_pipeline(5, 6);
+        assert_eq!(r.current.stream.words(), expected.words());
     }
 
     #[test]
